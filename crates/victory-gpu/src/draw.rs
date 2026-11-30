@@ -761,9 +761,10 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
+        // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the
