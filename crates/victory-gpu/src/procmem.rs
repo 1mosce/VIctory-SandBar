@@ -315,12 +315,37 @@ fn on_by(v: Option<&std::ffi::OsStr>) -> bool {
     v.is_some_and(|v| v == "1")
 }
 
+/// Whether the walk is due: at most every `VICTORY_PROCESS_MEMORY_S`
+/// seconds (60 by default; the frame-rate line asks every 5).
+///
+/// The walk asks the system about every region of the address space
+/// (76,000 of them in the prison prologue on 16 GB, 2026-11-30), and that
+/// took 340-500 ms, at times 1.1 s, every five seconds. Meanwhile the
+/// address space's lock is the walk's: the layer's own `GetWriteWatch`,
+/// `VirtualProtect` and `VirtualAlloc` calls, made in every submission,
+/// wait behind it (a timeline of the diagnostics build showed a frame's
+/// present waiting in `VirtualQuery`).
+fn walk_due() -> bool {
+    static EVERY_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let every = *EVERY_MS.get_or_init(|| {
+        std::env::var("VICTORY_PROCESS_MEMORY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 1000
+    });
+    let now = crate::host::now_ms().max(1);
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < every {
+        return false;
+    }
+    LAST.store(now, Relaxed);
+    true
+}
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    if !on() || !walk_due() || WALKING.swap(true, Relaxed) {
         return;
     }
     let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
