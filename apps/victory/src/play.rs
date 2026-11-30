@@ -136,7 +136,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("VICTORY_CARD_ALL", "1"),
-    ("VICTORY_UAV_FOLD", "1"),
+    // Not VICTORY_UAV_FOLD=1 (it was in v2026.11.30.03): with it a host list
+    // fails to close (0x80070057, issue 4081) within minutes of play, three
+    // times in 11 minutes on an RTX 5080, and never in 47 minutes without it.
+    // Its own share of the gain above was not measured apart from the rest.
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     // Not VICTORY_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
