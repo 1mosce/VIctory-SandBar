@@ -229,6 +229,81 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
+/// `VICTORY_PROCESS_HEAPS=2`, at most once a minute: each heap's blocks in
+/// use walked (`HeapWalk`, under the heap's lock: the process's allocations
+/// wait meanwhile), by heap and by size class (powers of two), the largest
+/// first, to tell what holds the process's heaps (3.4 GB of them on a 16 GB
+/// PC, nothing else saying what): the process's own heap is the layer's
+/// and the C runtime's (Rust allocates there), the others mostly the
+/// driver's.
+fn heap_walk() -> Option<String> {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessHeap, GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
+    };
+    const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x0004;
+    let mb = |b: u64| b >> 20;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 60_000 {
+        return None;
+    }
+    LAST.store(now.max(1), Relaxed);
+    let began = std::time::Instant::now();
+    let mut per_heap: Vec<(u64, u64, bool)> = Vec::new();
+    let mut classes = [(0u64, 0u64); 40];
+    // SAFETY: the handles are the process's own heaps; each is locked while
+    // it is walked, and the entry is the documented in/out structure.
+    unsafe {
+        let own = GetProcessHeap();
+        let n = GetProcessHeaps(0, std::ptr::null_mut()) as usize;
+        let mut handles = vec![std::ptr::null_mut(); n + 8];
+        let n = (GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize).min(handles.len());
+        for &h in &handles[..n] {
+            if HeapLock(h) == 0 {
+                continue;
+            }
+            let mut e: PROCESS_HEAP_ENTRY = std::mem::zeroed();
+            let (mut blocks, mut bytes) = (0u64, 0u64);
+            while HeapWalk(h, &mut e) != 0 {
+                if e.wFlags & PROCESS_HEAP_ENTRY_BUSY != 0 {
+                    let size = e.cbData as u64;
+                    blocks += 1;
+                    bytes += size;
+                    let class = (64 - size.max(1).leading_zeros()) as usize;
+                    let c = &mut classes[class.min(39)];
+                    c.0 += 1;
+                    c.1 += size;
+                }
+            }
+            HeapUnlock(h);
+            per_heap.push((bytes, blocks, h == own));
+        }
+    }
+    per_heap.sort_by_key(|h| std::cmp::Reverse(h.0));
+    let heaps: Vec<String> = per_heap
+        .iter()
+        .take(5)
+        .map(|&(bytes, blocks, own)| format!("{} MB in {blocks} blocks{}", mb(bytes), if own { " (the process's own)" } else { "" }))
+        .collect();
+    let mut by_class: Vec<(usize, (u64, u64))> = classes.iter().copied().enumerate().filter(|(_, c)| c.1 > 0).collect();
+    by_class.sort_by_key(|c| std::cmp::Reverse(c.1.1));
+    let sizes: Vec<String> = by_class
+        .iter()
+        .take(8)
+        .map(|&(class, (n, bytes))| {
+            let from = if class == 0 { 0 } else { 1u64 << (class - 1) };
+            format!("{} MB in {n} blocks of {}..{} KiB", mb(bytes), from >> 10, (1u64 << class) >> 10)
+        })
+        .collect();
+    Some(format!(
+        "; walked in {} ms: heaps {}; by size {}",
+        began.elapsed().as_millis(),
+        heaps.join(", "),
+        sizes.join(", ")
+    ))
+}
+
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=1`; off by default).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -292,11 +367,13 @@ fn log() {
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
+        let walk = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v == "2") { heap_walk() } else { None };
         format!(
-            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept)",
+            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept){}",
             mb(allocated),
             mb(committed),
-            mb(committed.saturating_sub(allocated))
+            mb(committed.saturating_sub(allocated)),
+            walk.unwrap_or_default()
         )
     } else {
         String::new()
