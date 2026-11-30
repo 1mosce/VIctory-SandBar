@@ -12584,7 +12584,7 @@ impl HostList {
             // The names only feed slow-submission warnings (which print a
             // few) and the card meter's list names: past a few dozen per
             // list they were 100k+ small heap blocks for nothing.
-            let room = if crate::cardmeter::on() { usize::MAX } else { PIPELINE_NAMES_KEPT };
+            let room = if crate::cardmeter::pipelines() { usize::MAX } else { PIPELINE_NAMES_KEPT };
             if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }
