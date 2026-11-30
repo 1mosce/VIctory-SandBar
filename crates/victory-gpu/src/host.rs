@@ -953,7 +953,42 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     if !reclaimed_request {
+        textures_let_go();
+    }
+}
+
+/// The look for host copies of textures to let go
+/// ([`crate::resource::let_go_idle`]), on a thread of its own: on the
+/// submitting thread it took 18 ms a look on average and up to 1.5 s
+/// (a 16 GB PC, 25,000 copies), all of it frame time. It decides by idle
+/// time and by who holds a copy, not by which thread asks, and a flush
+/// asked for was already done at the next look. A look still going when
+/// the next is due is not doubled. `VICTORY_SWEEP_THREAD=0`: as before.
+fn textures_let_go() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_THREAD").is_none_or(|v| v != "0")) {
         crate::resource::let_go_idle();
+        return;
+    }
+    static WAKE: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("victory-texture-sweep".into())
+            .spawn(move || {
+                while take.recv().is_ok() {
+                    crate::resource::let_go_idle();
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match wake {
+        // Full: a look is due already.
+        Some(send) => {
+            let _ = send.try_send(());
+        }
+        None => crate::resource::let_go_idle(),
     }
 }
 
