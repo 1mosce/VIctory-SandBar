@@ -1460,6 +1460,11 @@ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
     if ready.warmup_mark.is_some() {
         return ready.warmup_mark.clone();
     }
+    // Not forced (user, 2026-11-30): a cache without made pipelines is preloaded only with
+    // `VICTORY_FIRST_START_PRELOAD=1`; otherwise only F1's PRELOAD SHADERS preloads.
+    if std::env::var("VICTORY_FIRST_START_PRELOAD").as_deref() != Ok("1") {
+        return None;
+    }
     let cfg = victory_core::Config::load().ok()?;
     let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
     if empty && ready.preload_mark.is_some() {
