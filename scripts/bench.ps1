@@ -269,7 +269,14 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
     $first = $null
-    foreach ($raw in [System.IO.File]::ReadLines($log)) {
+    # Opened sharing writes: a title that did not exit when stopped still holds
+    # its log open, and ReadLines then threw and the run had no summary (2 of
+    # 18 walking runs, 2026-11-30).
+    $stream = [System.IO.FileStream]::new($log, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+    $reader = [System.IO.StreamReader]::new($stream)
+    $logLines = New-Object System.Collections.Generic.List[string]
+    try { while ($null -ne ($l = $reader.ReadLine())) { $logLines.Add($l) } } finally { $reader.Dispose() }
+    foreach ($raw in $logLines) {
         # A log written with colours (no NO_COLOR) reads the same.
         $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
         if (-not $first -and $line -match '^(\S+Z)\s') { $first = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime() }
