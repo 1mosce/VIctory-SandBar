@@ -3922,6 +3922,9 @@ fn make_or_free_and_retry<T>(
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// State preludes recorded a second time after `E_OUTOFMEMORY`.
+static PRELUDE_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct CardShared {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -12262,10 +12265,10 @@ impl HostList {
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
+        // SAFETY (the closure's): the prelude is not executing (every
+        // submission is waited for); the textures are live. A fresh
+        // allocator is new and empty.
+        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 // First, while every buffer is as the call found it (common).
@@ -12296,6 +12299,40 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record(allocator, list, fresh);
+        // Out of video memory (the PC's memory shared with the card at the
+        // system's budget, as on an 8 GB card with 16 GB of RAM): the spares
+        // no list holds are freed and the prelude is recorded once more, on
+        // a new allocator, before the run is given up.
+        if let Err(e) = &recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            let freed = free_all_spares();
+            for (upload, _) in uploads {
+                upload.staging().unrecord_detile(submission);
+            }
+            for staging in &detiles {
+                staging.unrecord_detile(submission);
+            }
+            // SAFETY: plain object creation.
+            let again: windows::core::Result<ID3D12CommandAllocator> = host()
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+                .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+            if let Ok(again) = again {
+                retire(std::mem::replace(allocator, again));
+                *made = now_ms();
+                recorded = record(allocator, list, true);
+                let times = PRELUDE_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::warn!(
+                        freed_mb = freed >> 20,
+                        times,
+                        ok = recorded.is_ok(),
+                        "a host state prelude refused for want of memory (0x8007000E) was recorded again on a new allocator once the spares were freed"
+                    );
+                }
+            }
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }

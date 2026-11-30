@@ -2826,6 +2826,16 @@ impl Staging {
         if self.gpu.is_some() { 0 } else { self.base }
     }
 
+    /// Forgets that a prelude of `submission` recorded the detiling, so a
+    /// prelude recorded again (its first recording was lost, as to
+    /// `E_OUTOFMEMORY`) records it once more.
+    pub(crate) fn unrecord_detile(&self, submission: u64) {
+        if let Some(gpu) = &self.gpu {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _ = gpu.recorded.compare_exchange(submission, 0, Relaxed, Relaxed);
+        }
+    }
+
     /// On the card's way: records in `list` (the prelude of a list of
     /// submission `submission`) the detiling of the staging buffer, unless
     /// a prelude of the same submission already did. False if nothing was
