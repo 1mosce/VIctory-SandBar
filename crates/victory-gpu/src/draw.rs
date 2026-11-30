@@ -2659,7 +2659,6 @@ impl State {
     /// the host list).
     fn mirror_light(&self, list: &HostList) -> bool {
         const RENDER_TARGET: u32 = 0x4;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
             return false;
         };
@@ -2677,7 +2676,11 @@ impl State {
             (None, None) => return false,
         };
         crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        // Both shader read states (0xC0), not pixel-only (0x80): graphics
+        // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
+        // all stages, so leaving `colour` in 0x80 tripped D3D12 debug layer
+        // message 538 on later draws that bound it.
+        crate::list::ensure_state(list, colour as This, SHADER_RESOURCE);
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -2810,10 +2813,14 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
-            }
+            // Always ask `ensure_state` rather than gating on `last_depth_state`:
+            // a compute dispatch, copy, or other pass on the same list can move
+            // `self.depth` to `SHADER_RESOURCE` (0xC0) without clearing
+            // `last_depth_state`, which left draws missing `DEPTH_READ` (D3D12
+            // debug layer message 538). `HostList::transition` is a no-op when
+            // the list's tracked state already matches.
+            crate::list::ensure_state(list, self.depth as This, state);
+            self.last_depth_state = state;
         }
         true
     }
@@ -2831,6 +2838,21 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`). Set before `early_textures` so an
+        // early texture pass sees it too; a compute dispatch may move bound
+        // targets or depth to shader/UAV states, so mark them for re-sync on
+        // the next draw.
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            if compute {
+                self.targets_synced = false;
+                self.last_depth_state = 0;
+            }
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2891,14 +2913,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         // A mesh pipeline is not left bound under a pipeline of another
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
