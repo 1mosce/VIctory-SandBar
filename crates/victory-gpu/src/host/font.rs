@@ -67,6 +67,40 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
 }
 
 /// The bytes of a black and a white pixel of a swap chain's format.
+/// The sRGB colour `rgb`, opaque, in the bytes of a pixel of `format` (the formats of
+/// [`colours`]; a half-float back buffer holds linear light, so the colour is made linear).
+pub(super) fn encode(format: DXGI_FORMAT, rgb: [u8; 3]) -> Option<Vec<u8>> {
+    let [r, g, b] = rgb;
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => vec![r, g, b, 0xFF],
+        DXGI_FORMAT_B8G8R8A8_UNORM => vec![b, g, r, 0xFF],
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let ten = |c: u8| u32::from(c) * 1023 / 255;
+            (ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes().to_vec()
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            let linear = |c: u8| {
+                let c = f32::from(c) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            [linear(r), linear(g), linear(b), 1.0].iter().flat_map(|&v| half(v).to_le_bytes()).collect()
+        }
+        _ => return None,
+    })
+}
+
+/// `v` (0 to 1) as a half float.
+fn half(v: f32) -> u16 {
+    let v = v.clamp(0.0, 1.0);
+    if v < 6.1e-5 {
+        return (v / 5.96e-8).round() as u16;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x3FF;
+    ((exp as u32) << 10 | mant) as u16
+}
+
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],

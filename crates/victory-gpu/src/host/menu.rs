@@ -155,6 +155,26 @@ const PRESET: &str = "VICTORY_MENU_PRESET";
 /// Ray tracing in one row: off, the game's own in shaders (`VICTORY_BVH_BUILDER`), or the
 /// card's ray tracing cores (`VICTORY_HW_RT`); apps\victory\src\play.rs sets the two.
 const RT: &str = "VICTORY_MENU_RT";
+/// The row under PRESETS that picks the page of rows shown ([`page_of`]). Only the menu
+/// reads it: it is never saved, and every start opens on the first page.
+const PAGE: &str = "VICTORY_MENU_PAGE";
+
+/// The page a row is on (PRESETS and PAGE are on every page).
+fn page_of(var: &str) -> &'static str {
+    match var {
+        X_RES | S_RES | CONSOLE | DLSS | RT | ADAPTER | "VICTORY_DLSS_PRESET" | "VICTORY_MENU_FPS" => "picture",
+        "VICTORY_AMBIENT" | "VICTORY_SHADOW_LIFT" | "VICTORY_PROBE_NEUTRAL" | "VICTORY_AMBIENT_SPECULAR"
+        | "VICTORY_AMBIENT_AIR" | "VICTORY_WATER_LIGHT" | "VICTORY_LEAVE_OUT" | "VICTORY_PAINTED_EVERY" => "lighting",
+        "VICTORY_INPLACE_VIEW" | "VICTORY_VRAM_BUDGET_MB" | "VICTORY_SOFT_VIEWS" | "VICTORY_TEXTURE_NO_WAIT"
+        | "VICTORY_WC_NO_BACK" => "memory",
+        FRAMEGEN | "VICTORY_MENU_FG_TYPE" | "VICTORY_MOVIE_GATE" | MFG | FORCE_MFG => "framegen",
+        "VICTORY_ADVISOR" | "VICTORY_FPS_LINE" | "VICTORY_FULLSCREEN" => "display",
+        v if v == "VICTORY_PANEL" || v.starts_with("VICTORY_PANEL_") => "stats",
+        "VICTORY_CONTROLS" | "VICTORY_MOUSE_CAPTURE" | "VICTORY_MNK" | BINDS | "VICTORY_VEHICLE_AUTO_CENTER"
+        | "VICTORY_IME_ENGLISH" => "controls",
+        _ => "advanced",
+    }
+}
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
@@ -227,6 +247,8 @@ fn adapters() -> &'static [(&'static str, &'static str)] {
 
 const ON_UNSET: &[(&str, &str)] = &[("1", "ON"), ("", "OFF")];
 const UNSET_ON: &[(&str, &str)] = &[("", "OFF"), ("1", "ON")];
+/// A part of the stats panel: shown unless turned off.
+const SHOWN_HIDDEN: &[(&str, &str)] = &[("", "SHOWN"), ("0", "HIDDEN")];
 const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "BRIGHTENS DARK SCENE PIXELS BEFORE THE INTERFACE.",
@@ -252,7 +274,7 @@ const PRESET_ROWS: &[&str] = &[
 /// turns off the gray shadow lift (apps\victory\src\play.rs, `ULTRA_OFF`).
 #[rustfmt::skip]
 const PRESETS: &[(&str, &[(&str, &str)])] = &[
-    ("ultra", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "360"), (X_RES, "1080to1440"), (DLSS, "ultraperformance"), (RT, "off"),
+    ("ultra", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
         ("VICTORY_AMBIENT", ""), ("VICTORY_AMBIENT_SPECULAR", ""), ("VICTORY_AMBIENT_AIR", ""), ("VICTORY_PAINTED_EVERY", "")]),
     ("low", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
         ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
@@ -272,9 +294,11 @@ const ITEMS: &[Item] = &[
     // At the very top: a preset sets the rows it names (`PRESETS`); a row changed by hand
     // after that makes it CUSTOM.
     Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
+    // Which rows are shown under it (`page_of`).
+    Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
-    Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -292,6 +316,17 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
+    // What the stats panel shows, and how much of the game shows through it (panel.rs).
+    Item { var: "VICTORY_PANEL_SEE", label: "SEE-THROUGH", values: &[("", "OFF (SOLID)"), ("25", "25%"), ("50", "50%"), ("75", "75%")], live: true },
+    Item { var: "VICTORY_PANEL_FPS", label: "FPS AND FRAME TIME", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_GAME", label: "CONSOLE AND BUILD", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_PICTURE", label: "RESOLUTION, DLSS, RAYS", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_GPU", label: "GPU TIME AND DRAWS", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_MEMORY", label: "GAME RAM AND VRAM", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_CPU", label: "CPU USE AND FREE RAM", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_SPECS", label: "PC SPECS (CPU, RAM, GPU)", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_GRAPHS", label: "GRAPHS", values: SHOWN_HIDDEN, live: true },
+    Item { var: "VICTORY_PANEL_COST", label: "WHAT THE PANEL COSTS", values: UNSET_ON, live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
@@ -320,6 +355,9 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
+    // The card reads the game's memory where it is, in place of a copy (crate::inplace).
+    Item { var: "VICTORY_INPLACE_VIEW", label: "CARD READS GAME MEMORY", values: &[("", "OFF (COPIES)"), ("1", "PART"), ("2", "PART AND BUFFERS")], live: false },
+    Item { var: "VICTORY_VRAM_BUDGET_MB", label: "VIDEO MEMORY LIMIT", values: &[("", "AUTO"), ("4096", "4 GB"), ("6144", "6 GB"), ("8192", "8 GB"), ("10240", "10 GB"), ("12288", "12 GB")], live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     Item { var: "VICTORY_PAINTED_EVERY", label: "REPAINTED TEXTURES", values: &[("", "OFF"), ("1", "EVERY FRAME"), ("4", "EVERY 4 FRAMES")], live: false },
@@ -344,6 +382,31 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        PAGE => [
+            "WHICH ROWS ARE SHOWN: LEFT AND RIGHT TURN THE PAGE.",
+            "PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY,",
+            "STATS PANEL, CONTROLS, TOOLS, AND ADVANCED SWITCHES.",
+        ],
+        "VICTORY_PANEL_SEE" => [
+            "HOW MUCH OF THE GAME SHOWS THROUGH THE STATS PANEL.",
+            "ITS TEXT STAYS SOLID. CHANGES AT ONCE.",
+            "",
+        ],
+        "VICTORY_PANEL_SPECS" => [
+            "THE CPU AND ITS CLOCK NOW, THE RAM AND ITS SPEED,",
+            "THE GPU AND ITS VIDEO MEMORY.",
+            "",
+        ],
+        "VICTORY_INPLACE_VIEW" => [
+            "ON: THE CARD READS PARTS OF THE GAME MEMORY WHERE THEY",
+            "ARE, NOT A COPY. LESS PC MEMORY. MAY BE SLOWER OR NOT",
+            "WORK WITH EVERY CARD. OFF: COPIES, AS BEFORE.",
+        ],
+        "VICTORY_VRAM_BUDGET_MB" => [
+            "THE MOST VIDEO MEMORY THE GAME AIMS TO USE. LOWER LEAVES",
+            "ROOM FOR OTHER APPS, BUT TEXTURES MAY LOAD LATER. AUTO:",
+            "WHAT WINDOWS SAYS THE CARD HAS.",
+        ],
         PRESET => [
             "SETS RESOLUTION, CONSOLE, DLSS, RAY TRACING AND LIGHT AT",
             "ONCE: ULTRA PERFORMANCE (MOST FPS) UP TO MAX (BEST LOOK).",
@@ -957,14 +1020,96 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
     (bitmap[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+/// The menu's colours (sRGB): a dark panel, a coloured title bar and border, the picked
+/// row on a lighter bar, values in the accent colour, changes in amber, help text dimmed.
+const PANEL: [u8; 3] = [0x14, 0x16, 0x1F];
+const BAR: [u8; 3] = [0x1F, 0x8A, 0x4C];
+const PICKED: [u8; 3] = [0x2C, 0x31, 0x48];
+const TEXT: [u8; 3] = [0xE6, 0xE8, 0xEE];
+const LABEL: [u8; 3] = [0xB9, 0xBF, 0xCC];
+const VALUE: [u8; 3] = [0x7C, 0xC4, 0xFF];
+const VALUE_PICKED: [u8; 3] = [0x8C, 0xF0, 0xAE];
+const CHANGED: [u8; 3] = [0xFF, 0xC8, 0x57];
+const DIM: [u8; 3] = [0x80, 0x88, 0x9C];
+const PALETTE: [[u8; 3]; 10] = [PANEL, BAR, PICKED, TEXT, LABEL, VALUE, VALUE_PICKED, CHANGED, DIM, BAR];
+
+/// The palette entry of the pixel at `(x, y)` (unscaled): its background where the font
+/// has no dot, else the colour of the text it is part of.
+fn shade(lines: &[String], x: u32, y: u32, (width, height): (u32, u32)) -> usize {
+    // (Places in `PALETTE`.)
+    const PANEL_: usize = 0;
+    const BAR_: usize = 1;
+    const PICKED_: usize = 2;
+    const TEXT_: usize = 3;
+    const LABEL_: usize = 4;
+    const VALUE_: usize = 5;
+    const VALUE_PICKED_: usize = 6;
+    const CHANGED_: usize = 7;
+    const DIM_: usize = 8;
+    const BORDER_: usize = 9;
+    // A one-dot border all round.
+    if x == 0 || y == 0 || x + 1 >= width || y + 1 >= height {
+        return BORDER_;
+    }
+    if lines.len() == 1 {
+        // The frame-rate line in the corner: plain text on the panel.
+        return if lit(lines, x, y) { TEXT_ } else { PANEL_ };
+    }
+    let line = y.saturating_sub(RIM) / CELL.1;
+    let column = x.saturating_sub(RIM) / CELL.0;
+    let text = lines.get(line as usize).map_or("", String::as_str);
+    let is_row = (3..3 + ROWS as u32).contains(&line) && y >= RIM;
+    let picked = is_row && text.starts_with('>');
+    // The title bar runs to the top edge; the picked row's bar spans the box.
+    let background = if line == 0 || y < RIM {
+        BAR_
+    } else if picked {
+        PICKED_
+    } else {
+        PANEL_
+    };
+    if !lit(lines, x, y) {
+        return background;
+    }
+    if line == 0 {
+        return TEXT_;
+    }
+    if !is_row {
+        // Help under the title and the link are dim, a note is amber, what a row does is plain.
+        let last = lines.len() as u32 - 1;
+        return if line == 1 || line == last {
+            DIM_
+        } else if line + 1 == last {
+            CHANGED_
+        } else {
+            LABEL_
+        };
+    }
+    // A setting's row: `> LABEL   < VALUE > *`.
+    let bytes = text.as_bytes();
+    let open = bytes.iter().skip(1).position(|&b| b == b'<').map(|i| i + 1);
+    let close = bytes.iter().rposition(|&b| b == b'>').filter(|&i| i > 0);
+    match (open, close) {
+        (Some(open), Some(close)) if (column as usize) >= open && (column as usize) <= close => {
+            if picked { VALUE_PICKED_ } else { VALUE_ }
+        }
+        (Some(_), Some(close)) if (column as usize) > close => CHANGED_,
+        _ if column == 0 => VALUE_PICKED_,
+        _ => {
+            if picked { TEXT_ } else { LABEL_ }
+        }
+    }
+}
+
+fn painted(lines: &[String], scale: u32, colours: &[Vec<u8>], pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
+    let shape = (width / scale, height / scale);
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = &colours[shade(lines, x, y, shape)];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -1021,8 +1166,10 @@ impl Buffers {
     }
 
     fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let Some(colours) = PALETTE.iter().map(|&rgb| super::font::encode(self.format, rgb)).collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        let picture = painted(lines, self.scale, &colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read frames ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -1096,7 +1243,17 @@ impl Menu {
     /// Row `row` is left out: the picture row of the console not picked.
     fn hidden(&self, row: usize) -> bool {
         let series_s = self.value(CONSOLE) == "series-s";
-        ITEMS.get(row).is_some_and(|i| if series_s { i.var == X_RES } else { i.var == S_RES })
+        let page = match self.value(PAGE) {
+            "" => "picture",
+            page => page,
+        };
+        // The tools (shaders, saves, reset) are on their own page; close and save on every page.
+        if let Some(action) = row.checked_sub(ITEMS.len()) {
+            return action < CLOSE && page != "tools";
+        }
+        ITEMS.get(row).is_some_and(|i| {
+            (if series_s { i.var == X_RES } else { i.var == S_RES }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+        })
     }
 
     /// The rows shown, settings then actions.
@@ -1174,7 +1331,9 @@ impl Menu {
             let line = if let Some(item) = ITEMS.get(row) {
                 let value = &self.values[row];
                 let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
+                let mark = if item.var == PAGE {
+                    ""
+                } else if *value != self.started[row] { if live(item) { " *LIVE" } else { " *" } } else if live(item) { " LIVE" } else { "" };
                 format!("{cursor} {:<27} < {shown} >{mark}", item.label)
             } else {
                 format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
@@ -1426,7 +1585,7 @@ impl Menu {
             .filter(|(k, _)| k.starts_with("VICTORY_"))
             .collect();
         for (i, item) in ITEMS.iter().enumerate() {
-            if self.values[i] == self.started[i] {
+            if self.values[i] == self.started[i] || item.var == PAGE {
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
@@ -2462,6 +2621,7 @@ mod tests {
             let saved = std::fs::read_to_string(&file).unwrap();
             assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
         }
+        turn_to(&mut menu, "lighting");
         assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
         menu.change_and_save(row, 1);
         assert_eq!(crate::compose::shadow_lift(), 0.0);
@@ -2742,7 +2902,8 @@ mod tests {
         "series-s".clone_into(&mut menu.values[console]);
         assert!(menu.rows().contains(&s) && !menu.rows().contains(&x));
         assert_eq!(menu.step(-1), s);
-        assert_eq!(menu.step(1), console + 1);
+        let shown = menu.rows();
+        assert_eq!(menu.step(1), shown[shown.iter().position(|&r| r == console).unwrap() + 1]);
         // the size and DLSS's mode follow each other on Series S
         "quality".clone_into(&mut menu.values[dlss]);
         "720".clone_into(&mut menu.values[s]);
@@ -2846,11 +3007,11 @@ mod tests {
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (preset, console, x, s, dlss, rt) = (at(PRESET), at(CONSOLE), at(X_RES), at(S_RES), at(DLSS), at(RT));
         // At the very top, then the resolution, then the console.
-        assert_eq!((preset, x, s, console), (0, 1, 2, 3));
+        assert_eq!((preset, x, s, console), (0, 2, 3, 4));
         "custom".clone_into(&mut menu.values[preset]);
         menu.change(preset, 1);
         assert_eq!(menu.values[preset], "ultra");
-        assert_eq!((menu.values[console].as_str(), menu.values[s].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-s", "360", "ultraperformance", "off"));
+        assert_eq!((menu.values[console].as_str(), menu.values[s].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-s", "540", "performance", "off"));
         menu.change(preset, -2);
         assert_eq!(menu.values[preset], "max");
         assert_eq!((menu.values[console].as_str(), menu.values[x].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-x", "4k", "dlaa", "hardware"));
@@ -2864,6 +3025,36 @@ mod tests {
         }
         menu.change(rt, -1);
         assert_eq!((menu.values[rt].as_str(), menu.values[preset].as_str()), ("software", "custom"));
+    }
+
+    /// `VICTORY_MENU_SHOT=<folder>`: the menu's picture, page by page, as PPM files there.
+    #[test]
+    #[ignore = "writes pictures; run with VICTORY_MENU_SHOT"]
+    fn menu_pictures() {
+        let Some(dir) = std::env::var_os("VICTORY_MENU_SHOT") else { return };
+        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let colours: Vec<Vec<u8>> = PALETTE.iter().map(|&rgb| super::super::font::encode(format, rgb).unwrap()).collect();
+        let mut menu = blank_menu();
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        for (n, (value, _)) in ITEMS[page].values.iter().enumerate() {
+            (*value).clone_into(&mut menu.values[page]);
+            menu.at = if n == 0 { 0 } else { page };
+            let lines = menu.lines();
+            let scale = 2;
+            let (w, h) = size(scale);
+            let pitch = (w as usize * 4).next_multiple_of(256);
+            let picture = painted(&lines, scale, &colours, pitch);
+            let mut ppm = format!("P6
+{w} {h}
+255
+").into_bytes();
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    ppm.extend_from_slice(&picture[y * pitch + x * 4..y * pitch + x * 4 + 3]);
+                }
+            }
+            std::fs::write(std::path::Path::new(&dir).join(format!("menu-{n}-{value}.ppm")), ppm).unwrap();
+        }
     }
 
     #[test]
@@ -3068,7 +3259,7 @@ mod tests {
         // Next visual line after x_slot skips s_idx cleanly.
         assert_eq!(
             menu.hit_test(cell_center(w, h, 3 + x_slot + 1, 10)),
-            Some(BoxHit { row: s_idx + 1, col: 10 })
+            Some(BoxHit { row: visible_x[x_slot + 1], col: 10 })
         );
 
         "series-s".clone_into(&mut menu.values[console_idx]);
@@ -3081,8 +3272,16 @@ mod tests {
             Some(BoxHit { row: s_idx, col: 32 })
         );
 
-        // Scrolled view (`first > 0`): line 3 maps to the scrolled first row, not row 0.
-        menu.at = ITEMS.len() + 2;
+        // Scrolled view (`first > 0`, on the longest page): line 3 maps to the scrolled first row, not row 0.
+        // (pages keep most lists short: a page that scrolls, if any does)
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        let long = ITEMS[page].values.iter().map(|(v, _)| *v).find(|v| {
+            turn_to(&mut menu, v);
+            menu.rows().len() > ROWS
+        });
+        let Some(long) = long else { return };
+        turn_to(&mut menu, long);
+        menu.at = ITEMS.len() + CLOSE;
         let (start_line, visible_scrolled) = menu.visible_layout();
         assert_eq!(start_line, 3);
         assert!(visible_scrolled[0] > 0);
@@ -3094,6 +3293,12 @@ mod tests {
             hit_test_menu_box(cell_center(w, h, 3 + ROWS - 1, 4), (w, h), start_line, &visible_scrolled),
             Some(BoxHit { row: visible_scrolled[ROWS - 1], col: 4 })
         );
+    }
+
+    /// Turns `menu` to page `name` (the PAGE row's value).
+    fn turn_to(menu: &mut Menu, name: &str) {
+        let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
+        name.clone_into(&mut menu.values[page]);
     }
 
     #[test]
@@ -3115,6 +3320,7 @@ mod tests {
         assert!(!menu.changed);
 
         // Moving within the same row preserves CONFIRM_PRELOAD; moving to another row clears it.
+        turn_to(&mut menu, "tools");
         menu.at = ITEMS.len() + PRELOAD;
         let (_, visible) = menu.visible_layout();
         let preload_slot = visible.iter().position(|&r| r == ITEMS.len() + PRELOAD).unwrap();
@@ -3153,6 +3359,7 @@ mod tests {
 
             // Wide-label setting (`VICTORY_ASYNC_SUBMIT`, `<` at col 40).
             let async_idx = ITEMS.iter().position(|i| i.var == "VICTORY_ASYNC_SUBMIT").unwrap();
+            turn_to(&mut menu, "advanced");
             menu.at = async_idx;
             let (_, visible) = menu.visible_layout();
             let slot = visible.iter().position(|&r| r == async_idx).unwrap();
@@ -3170,6 +3377,7 @@ mod tests {
             let mut menu = blank_menu();
             let dlss_idx = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
             menu.values[dlss_idx] = "off".to_owned();
+            turn_to(&mut menu, "tools");
             menu.at = ITEMS.len() + SAVE_NEXT;
             let (_, visible) = menu.visible_layout();
             let save_slot = visible.iter().position(|&r| r == ITEMS.len() + SAVE_NEXT).unwrap();

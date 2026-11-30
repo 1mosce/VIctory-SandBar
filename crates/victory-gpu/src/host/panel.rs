@@ -120,6 +120,43 @@ pub(super) struct Shape {
 
 /// The numbers panel's box.
 const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
+/// The most lines the panel's parts make together: its buffers are that big.
+const MOST_LINES: u32 = 20;
+const BIGGEST: Shape = Shape { columns: COLUMNS, lines: MOST_LINES, graphs: GRAPHS };
+
+/// Which parts the panel shows: F1's STATS PANEL page, read at each text (its
+/// rows change these at once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Parts {
+    fps: bool,
+    game: bool,
+    picture: bool,
+    gpu: bool,
+    memory: bool,
+    cpu: bool,
+    specs: bool,
+    cost: bool,
+    graphs: bool,
+}
+
+fn parts() -> Parts {
+    let on = |var: &str, default: bool| match std::env::var(var).as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => default,
+    };
+    Parts {
+        fps: on("VICTORY_PANEL_FPS", true),
+        game: on("VICTORY_PANEL_GAME", true),
+        picture: on("VICTORY_PANEL_PICTURE", true),
+        gpu: on("VICTORY_PANEL_GPU", true),
+        memory: on("VICTORY_PANEL_MEMORY", true),
+        cpu: on("VICTORY_PANEL_CPU", true),
+        specs: on("VICTORY_PANEL_SPECS", true),
+        cost: on("VICTORY_PANEL_COST", false),
+        graphs: on("VICTORY_PANEL_GRAPHS", true),
+    }
+}
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
@@ -254,7 +291,7 @@ pub(super) fn process_memory() -> (u64, u64) {
 
 /// The PC's memory in bytes: physical free and in all, and what is left to
 /// commit before the system's limit.
-fn pc_memory() -> (u64, u64, u64) {
+pub(super) fn pc_memory() -> (u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -338,7 +375,8 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds,
 /// `output` the picture's size.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
+#[allow(clippy::too_many_arguments)]
+fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (_, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
@@ -364,27 +402,51 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         "RAY TRACING OFF"
     };
     let [cpu, free] = pc_lines(pc);
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
-        picture,
-        upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::framegen_reading()),
-        rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        cpu,
-        free,
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-        LEGEND.to_owned(),
-    ]
+    let mut out = Vec::new();
+    if parts.fps {
+        out.push(format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"));
+    }
+    if parts.game {
+        out.push(format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase());
+    }
+    if parts.picture {
+        out.push(picture);
+        out.push(upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))));
+        out.push(generated(fps, crate::streamline::framegen_reading()));
+        out.push(rays.to_owned());
+    }
+    if parts.gpu {
+        out.push(format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3));
+        out.push(format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]));
+    }
+    if parts.memory {
+        out.push(format!("GAME RAM {:.1} GB", gb(private)));
+        out.push(format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)));
+    }
+    if parts.cpu {
+        out.push(cpu);
+        out.push(free);
+    }
+    if parts.specs {
+        out.extend(super::specs::lines(host, COLUMNS as usize));
+    }
+    if parts.cost {
+        out.push(format!("THIS PANEL {:.0} US A FRAME", cost));
+    }
+    if parts.graphs {
+        out.push(LEGEND.to_owned());
+    }
+    out.truncate(MOST_LINES as usize);
+    out
 }
 
 /// The buffers of a box that size and format.
 struct Buffers {
     shape: Shape,
+    /// The shape of the last picture written (within `shape`).
+    drawn: Shape,
+    /// Painted as 8-bit RGBA with alpha for [`super::overlay`], not in `format`.
+    blend: bool,
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
@@ -401,8 +463,13 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+        Self::new_for(host, shape, format, scale, false)
+    }
+
+    fn new_for(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32, blend: bool) -> Option<Buffers> {
         let (width, height) = size(shape, scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
+        let bytes_each = if blend { 4 } else { colours(format)?[0].len() as u32 };
+        let pitch = (width * bytes_each).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES {
@@ -426,12 +493,24 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        Some(Buffers { shape, drawn: shape, blend, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
     fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
+        self.write_shaped(lines, graphs, self.shape);
+    }
+
+    /// Writes a picture of `shape`, which fits in the buffers' own.
+    fn write_shaped(&mut self, lines: &[String], graphs: &[Vec<f32>], shape: Shape) {
+        const SEE: [&[u8]; 2] = [&[0, 0, 0, 0], &[0xFF, 0xFF, 0xFF, 0xFF]];
+        let colours = if self.blend {
+            SEE
+        } else {
+            let Some(colours) = colours(self.format) else { return };
+            colours
+        };
+        self.drawn = shape;
+        let picture = painted(lines, graphs, shape, self.scale, colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -441,7 +520,7 @@ impl Buffers {
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.shape, self.scale);
+        let (w, h) = size(self.drawn, self.scale);
         if at.0 >= width || at.1 >= height {
             return;
         }
@@ -499,6 +578,8 @@ pub(super) struct Panel {
     history: Vec<Vec<f32>>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
+    /// The box the last text makes (its lines, and graphs or none).
+    shape: Shape,
 }
 
 impl Panel {
@@ -520,6 +601,7 @@ impl Panel {
             output: (0, 0),
             history: vec![Vec::new(); GRAPHS as usize],
             cpu: None,
+            shape: PANEL,
         }
     }
 
@@ -578,7 +660,9 @@ impl Panel {
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let pc = self.sample(1e3 / ms.max(0.001), host);
-        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
+        let parts = parts();
+        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host, parts);
+        self.shape = Shape { columns: COLUMNS, lines: self.lines.len() as u32, graphs: if parts.graphs { GRAPHS } else { 0 } };
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -608,19 +692,40 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        // See-through (`VICTORY_PANEL_SEE`): painted with alpha and blended.
+        let solid = super::overlay::solid().filter(|_| super::overlay::takes(format));
+        let blend = solid.is_some();
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.blend) != (format, scale, blend)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
+            self.buffers = Buffers::new_for(host, BIGGEST, format, scale, blend);
             self.failed = self.buffers.is_none();
             self.failed_at = self.failed.then_some((format, scale));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines, &self.history);
+            buffers.write_shaped(&self.lines, &self.history, self.shape);
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
+        match solid {
+            Some(solid) => {
+                // SAFETY: an open list and live buffers.
+                unsafe {
+                    if std::mem::take(&mut buffers.fresh) {
+                        list.list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
+                        crate::barstat::rb(&list.list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                    }
+                }
+                let size = size(buffers.drawn, buffers.scale);
+                if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, (0, 0), size, solid) {
+                    // No pipeline: solid from the next frame on.
+                    // SAFETY: plain variable change, read by this thread.
+                    unsafe { std::env::remove_var("VICTORY_PANEL_SEE") };
+                    self.changed = true;
+                }
+            }
+            None => buffers.copy(&list.list, back, (0, 0), (width, height)),
+        }
         self.cost += began.elapsed();
     }
 }

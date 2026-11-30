@@ -7624,6 +7624,8 @@ pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
+mod overlay;
+mod specs;
 pub(crate) mod place;
 mod pacing;
 mod smooth;

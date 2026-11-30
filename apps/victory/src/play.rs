@@ -638,14 +638,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = (if ultra { Some("360") } else { saved("VICTORY_MENU_S_RES") })
+    let s_res = (if ultra { Some("540") } else { saved("VICTORY_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
     if ultra {
-        // DLSS's upscaling makes 640x360 the scene; without NVIDIA's files the start falls
-        // back to the game's own 1280x720 (the other sizes need DLSS).
-        dlss = "ultraperformance";
+        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
+        // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
+        // player's arms turn black and back every few frames (2026-11-30, RTX 5070).
+        dlss = "performance";
     }
     if series_s
         && dlss != "off"
@@ -2062,7 +2063,8 @@ VICTORY_MENU_ULTRA=1
         let (s, series_s) = settings(&options(), &menu, Some(Path::new("sdk")));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(series_s);
-        assert_eq!(get("VICTORY_DLSS_MODE"), Some("ultraperformance"));
+        assert_eq!(get("VICTORY_DLSS_MODE"), Some("performance"));
+        assert_eq!(get("VICTORY_MENU_S_RES"), Some("540"));
         for k in ULTRA_OFF {
             assert!(!s.contains_key(*k), "{k} still set");
         }
