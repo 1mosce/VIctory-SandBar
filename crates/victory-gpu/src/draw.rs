@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::host::Trim;
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -781,15 +782,15 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
-        self.dynamic.clear();
+        self.dynamic.trim();
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
-        self.fresh_tables.clear();
+        self.fresh_tables.trim();
         self.recording = 0;
-        self.root_srv_slots.clear();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = true;
     }
@@ -2077,10 +2078,10 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.fresh_tables.clear();
-        self.root_srv_slots.clear();
+        self.fresh_tables.trim();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = false;
         self.recording = 0;

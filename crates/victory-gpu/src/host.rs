@@ -4788,30 +4788,80 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
-        self.uploads.clear();
+        // Trimmed, not just cleared: 1,100 lists each kept their largest
+        // recording's tables, an estimated 300-500 MB of heap on 16 GB.
+        self.copies.trim();
+        self.uploads.trim();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
-        self.kept.clear();
-        self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
-        self.constants.clear();
+        self.kept.trim();
+        self.bound.trim();
+        self.refreshed.trim();
+        self.gpu_written.trim();
+        self.filled.trim();
+        self.constants.trim();
         self.batch_writes = None;
         self.pool_writes.clear();
-        self.textures.clear();
-        self.writes.clear();
-        self.backs.clear();
+        self.textures.trim();
+        self.writes.trim();
+        self.backs.trim();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
         self.detiles.clear();
-        self.placed_written.clear();
+        self.placed_written.trim();
         self.placed_cbv = None;
         self.held.clear();
+    }
+}
+
+/// Clearing a table for reuse, but giving back its room when that is more
+/// than four times what it held (and over [`TRIM_FLOOR`] entries): a busy
+/// recording's room stays, a one-off peak's goes.
+pub(crate) trait Trim {
+    fn trim(&mut self);
+}
+
+const TRIM_FLOOR: usize = 64;
+
+/// Pipeline names a host list keeps for reports ([`HostList::used_pipeline`]).
+const PIPELINE_NAMES_KEPT: usize = 24;
+
+/// The room to shrink to, if `room` is too much for `len` entries.
+fn trimmed_room(len: usize, room: usize) -> Option<usize> {
+    let keep = len.max(TRIM_FLOOR);
+    (room > 4 * keep).then_some(2 * keep)
+}
+
+impl<T> Trim for Vec<T> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Trim for std::collections::HashSet<T, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Trim for std::collections::HashMap<K, V, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
     }
 }
 
@@ -11662,8 +11712,8 @@ impl HostList {
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
@@ -12496,7 +12546,11 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &str) {
         {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if !pipelines.contains(name) {
+            // The names only feed slow-submission warnings (which print a
+            // few) and the card meter's list names: past a few dozen per
+            // list they were 100k+ small heap blocks for nothing.
+            let room = if crate::cardmeter::on() { usize::MAX } else { PIPELINE_NAMES_KEPT };
+            if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }
         }
