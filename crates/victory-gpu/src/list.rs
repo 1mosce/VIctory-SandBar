@@ -1607,21 +1607,46 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     crate::resource::want_level(twin, 0);
                 }
                 let Some(other) = crate::resource::host_resource(twin) else { continue };
-                // A whole copy only between host textures laid out alike: a
-                // twin's copy that begins at a later level (held levels) is
-                // smaller, and D3D12 refuses the copy (the list does not
-                // close). Left out.
+                // A whole copy only between host textures laid out alike (the
+                // twin's and the source's, the copy's two ends). Either may
+                // begin at a later level than the title's (held levels), and
+                // D3D12 refuses a whole copy between unlike ones (the list
+                // does not close): then each subresource both hold, at the
+                // same size, is copied on its own
+                // (`crate::resource::whole_copy_pairs`), and the twin is
+                // not left as it was.
                 // SAFETY: live textures.
-                let (a, b) = unsafe { (to.GetDesc(), other.GetDesc()) };
-                if (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels) != (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels) {
-                    crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, other layout");
+                let (a, b) = unsafe { (from.GetDesc(), other.GetDesc()) };
+                let alike = (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels) == (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels);
+                let pairs = if alike { Vec::new() } else { crate::resource::whole_copy_pairs(twin, other, src, from) };
+                if !alike && pairs.is_empty() {
+                    crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, no level held alike");
                     continue;
                 }
                 crate::texture::host_written(twin);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
-                // SAFETY: an open list; live textures laid out alike.
-                unsafe { list.list.CopyResource(other, from) };
+                if alike {
+                    // SAFETY: an open list; live textures laid out alike.
+                    unsafe { list.list.CopyResource(other, from) };
+                    continue;
+                }
+                use windows::Win32::Graphics::Direct3D12::{
+                    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                };
+                let at = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+                };
+                for (to_sub, from_sub) in pairs {
+                    let (dest, source) = (at(other, to_sub), at(from, from_sub));
+                    // SAFETY: an open list; live textures of one format
+                    // family whose two subresources are the same size
+                    // (`crate::resource::host_target`).
+                    unsafe { list.list.CopyTextureRegion(&dest, 0, 0, 0, &source, None) };
+                }
             }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
