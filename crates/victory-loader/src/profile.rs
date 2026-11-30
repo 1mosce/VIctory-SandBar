@@ -9,6 +9,9 @@
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
 //! frame at that moment.
+//!
+//! `VICTORY_PROFILE=1` is not a schedule and starts nothing here: it is the
+//! sampler of named threads with symbols and folded stacks (`sampler.rs`).
 
 use std::collections::HashMap;
 use std::io::Write;
