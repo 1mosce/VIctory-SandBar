@@ -53,6 +53,29 @@ static HEAP_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// bytes they reserve; their committed part is in the census.
 static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Private bytes at console addresses that the last walk found (the
+/// title's own heaps and stacks; [`title_own`]), and whether a walk has run.
+static TITLE_PRIVATE: AtomicU64 = AtomicU64::new(0);
+static WALKED: AtomicBool = AtomicBool::new(false);
+
+/// The memory the title itself holds, as the console would count it: the
+/// private pages at console addresses (the last walk's: up to five seconds
+/// old), the physical-page sections it made (their reserved size: each
+/// physical page once, however many views show it) and its `XMemAlloc`
+/// blocks. `None` until a walk has run (`VICTORY_PROCESS_MEMORY=0`: never).
+/// Not the layer's own memory: host copies, shaders and the card's driver
+/// are not the title's.
+pub fn title_own() -> Option<u64> {
+    WALKED.load(Relaxed).then(|| {
+        own_sum(TITLE_PRIVATE.load(Relaxed), SECTIONS[1].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed))
+    })
+}
+
+/// [`title_own`]'s three parts, added.
+fn own_sum(private: u64, sections: u64, heap: u64) -> u64 {
+    private.saturating_add(sections).saturating_add(heap)
+}
+
 /// An `XMemAlloc` block of `size` bytes was made (`made`) or freed.
 pub fn heap_block(size: usize, made: bool) {
     if made {
@@ -362,6 +385,8 @@ fn log() {
     let started = std::time::Instant::now();
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
+    TITLE_PRIVATE.store(census.private[0], Relaxed);
+    WALKED.store(true, Relaxed);
     let walked = started.elapsed();
     let card = crate::host::host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
     CARD_MAPPED.store(census.write_combined + 1, Relaxed);
@@ -531,6 +556,12 @@ mod tests {
         assert_eq!(sizes[0], 29);
         let inside = tally([region(0x10, 1 << 30, Kind::Private)], |_| true);
         assert!(inside.biggest.is_empty(), "the title's own are not asked about");
+    }
+
+    #[test]
+    fn the_titles_own_memory_is_its_three_parts() {
+        assert_eq!(own_sum(3 << 30, 4 << 30, 1 << 20), (7 << 30) + (1 << 20));
+        assert_eq!(own_sum(u64::MAX, 1, 1), u64::MAX, "saturates");
     }
 
     #[test]
