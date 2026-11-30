@@ -676,7 +676,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if !p.retry_waits() {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
+            if big_aside(p) {
+                dropped(p, frame);
+            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it: that
                 // worker runs at the title's priority meanwhile ([`boost`]).
                 // (The dispatch's thread waits on the build's lock, and a
@@ -722,6 +724,25 @@ fn first_use(p: &Arc<Pending>) {
     if super::library::note_used(&p.key) && p.made.get().is_none() {
         warm_siblings(p);
     }
+}
+
+/// `VICTORY_RT_BIG_ASIDE=<bytes>` (off unless given), with hardware ray tracing: dispatches of
+/// compute programs at least that big are dropped until their pipeline is made, the frames go on.
+/// The title's programs that shade what rays hit (`CS_RaytracingResolve`, some 58-79 KB each) took
+/// the driver 2-5 s apiece, and a frame that met one stood as long: 8-11 times in runs of one to
+/// two minutes, none in three later ones with 40000 (RTX 4080, Ryzen 7 9800X3D, 30 Nov 2026; their
+/// caches were also warmer). Programs below the size are waited for as before, which a first
+/// start still shows. A dispatch made only once is lost if
+/// its program is that big: not for the first scene's and the passes over the screen.
+fn big_aside(p: &Pending) -> bool {
+    static FROM: OnceLock<usize> = OnceLock::new();
+    let from = *FROM.get_or_init(|| std::env::var("VICTORY_RT_BIG_ASIDE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    from > 0
+        && p.graphics.is_none()
+        && !p.screen
+        && !p.scene_input
+        && crate::hwrt::requested()
+        && p.shaders.iter().any(|s| s.container.len() >= from)
 }
 
 /// The host pipeline if it is made; otherwise queues it (on first use) and
