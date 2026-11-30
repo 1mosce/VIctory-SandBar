@@ -1090,7 +1090,9 @@ fn emit_strict(
                 // exact 64-lane semantics without wave-wide barrier transformations
                 // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
                 // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
-                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
+                if crate::fold::enabled()
+                    && fold_named(c)
+                    && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
                     return Ok(shader);
@@ -1534,26 +1536,52 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// indoors on an RTX 5070, where many lights meet many particles.
 const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 
+/// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
+/// and the submerged ones, GTA VI 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
+/// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
+/// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
+const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
+
+/// The texts of a comma-separated list in the environment variable `name`, if it is set.
+fn env_texts(name: &str) -> Option<Vec<String>> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+}
+
+/// Whether a part of `c` holds one of `texts` (a program name, `CS_ShadowRender`...).
+fn container_holds(c: &Container, texts: &[String]) -> bool {
+    texts.iter().any(|t| {
+        let t = t.as_bytes();
+        c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+    })
+}
+
 fn fold_named(c: &Container) -> bool {
     type Texts = std::sync::OnceLock<Option<Vec<String>>>;
     static ONLY: Texts = std::sync::OnceLock::new();
     static SKIP: Texts = std::sync::OnceLock::new();
-    let texts = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>())
-    };
-    let holds = |list: &Vec<String>| {
-        list.iter().any(|t| {
-            let t = t.as_bytes();
-            c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
-        })
-    };
-    let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
+    let only = ONLY.get_or_init(|| env_texts("VICTORY_WAVE_FOLDED_ONLY"));
     let skip = SKIP.get_or_init(|| {
-        texts("VICTORY_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
+        env_texts("VICTORY_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
     });
-    only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
+    only.as_ref().is_none_or(|l| container_holds(c, l)) && !skip.as_ref().is_some_and(|l| container_holds(c, l))
+}
+
+/// Programs folded before the wave-wide branches even past [`crate::fold::fits_host_regs`]:
+/// `VICTORY_WAVE_FOLDED_FIRST=<text>,...`; unset, [`FOLDED_FIRST_BY_DEFAULT`]; set empty, none.
+fn fold_first(c: &Container) -> bool {
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| {
+        env_texts("VICTORY_WAVE_FOLDED_FIRST")
+            .unwrap_or_else(|| FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect())
+    });
+    fold_first_in(c, first)
+}
+
+fn fold_first_in(c: &Container, first: &[String]) -> bool {
+    container_holds(c, first)
 }
 
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
@@ -2197,6 +2225,20 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn the_waters_tiled_light_is_folded_first() {
+        use crate::dxbc::{Container, FourCC, Part};
+        let first: Vec<String> = super::FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect();
+        let holding = |data: &'static [u8]| Container {
+            digest: [0; 16],
+            version: (0, 0),
+            parts: vec![Part { fourcc: FourCC(*b"STAT"), offset: 0, data }],
+        };
+        assert!(super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights"), &first));
+        assert!(!super::fold_first_in(&holding(b"ptfx_CS_lightAtlas_Sprite"), &first));
+        assert!(!super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled"), &[]));
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
