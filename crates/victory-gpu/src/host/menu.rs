@@ -1263,6 +1263,9 @@ impl Menu {
                 let v = get(i.var);
                 if i.var == "VICTORY_VEHICLE_AUTO_CENTER" && v != "1" {
                     String::new()
+                } else if i.var == PAGE && v.is_empty() {
+                    // Never saved: every start opens on the first page, shown by its name.
+                    "picture".to_owned()
                 } else {
                     v
                 }
