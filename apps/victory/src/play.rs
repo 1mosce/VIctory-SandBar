@@ -127,7 +127,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SAMPLED_MARKS", "1"),
+    // Off (2026-11-30): the marks are a read of their buffer, a branch and an atomic write
+    // at every texture a shader picks from the heap, in 839 of a frame's 1231 shaders. On an
+    // RTX 3090 at native 1440p a recorded frame took 62.8 ms on the card with them and 52.1
+    // without (the same picture), and the opening's two steady stretches 47.6 -> 40.4 and
+    // 42.3 -> 37.0 ms a frame (one run each). Without them every slot picked by index
+    // counts as sampled lately (the order of uploads, first uploads over the room line);
+    // slot eviction by them was off already. `VICTORY_SAMPLED_MARKS=1` has them again.
+    ("VICTORY_SAMPLED_MARKS", "0"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),

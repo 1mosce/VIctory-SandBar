@@ -854,6 +854,10 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
         line.push_str(&format!("\t{name}={n}"));
     }
+    line.push_str("\tcalls=");
+    for (i, (name, n)) in census.calls.iter().enumerate() {
+        line.push_str(&format!("{}{name}:{n}", if i == 0 { "" } else { "," }));
+    }
     line.push('\n');
     let _ = lock(out).write_all(line.as_bytes());
 }
