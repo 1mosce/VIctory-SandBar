@@ -9554,6 +9554,22 @@ impl Host {
         let trace = relay_timing();
         let mut fetch_fence_time = Duration::ZERO;
         let item_count = items.len();
+        // The frame chain (`crate::chain`): the frame each thing belongs to,
+        // that of the flight before it.
+        let chain_frames: Vec<u64> = if crate::chain::on() {
+            let mut running = crate::chain::landed_frame();
+            items
+                .iter()
+                .map(|l| {
+                    if let Late::Run(flight) = l {
+                        running = crate::chain::card_done(flight.fence);
+                    }
+                    running
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let mut flights: Vec<&mut Flight> = items
@@ -9632,7 +9648,10 @@ impl Host {
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         let copy_back_time = trace.then(|| telling.duration_since(landing));
-        for item in items {
+        for (i, item) in items.into_iter().enumerate() {
+            if matches!(item, Late::Write(..) | Late::Signal(..)) {
+                crate::chain::told(chain_frames.get(i).copied().unwrap_or(0), landing.elapsed().as_micros() as u64);
+            }
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -9997,6 +10016,7 @@ impl Host {
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
             *target = *submitted;
+            crate::chain::flight(*target);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -10056,6 +10076,7 @@ impl Host {
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
             *target = *submitted;
+            crate::chain::flight(*target);
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,

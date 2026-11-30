@@ -38,6 +38,8 @@ pub mod copycount;
 #[cfg(windows)]
 mod gpureads;
 #[cfg(windows)]
+mod chain;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
