@@ -1744,6 +1744,86 @@ struct DecodedIb {
     icount: u32,
 }
 
+type MeshletKey = (u64, u32, u32, bool);
+
+/// A separate budget for cached committed upload buffers. The scratch leases
+/// and BLAS ledger account for different resources.
+const MESHLET_CACHE_BYTES: u64 = 256 << 20;
+
+struct MeshletCacheEntry<T> {
+    value: T,
+    bytes: u64,
+    used_at: AtomicU64,
+}
+
+struct MeshletCache<T> {
+    entries: HashMap<MeshletKey, MeshletCacheEntry<T>>,
+    bytes: u64,
+    limit: u64,
+    /// Frees may happen while a cache miss is being decoded outside the lock.
+    generation: u64,
+}
+
+impl<T> MeshletCache<T> {
+    fn new(limit: u64) -> Self {
+        Self { entries: HashMap::new(), bytes: 0, limit, generation: 0 }
+    }
+
+    fn get(&self, key: &MeshletKey, frame: u64) -> Option<&T> {
+        let entry = self.entries.get(key)?;
+        entry.used_at.fetch_max(frame, Ordering::Relaxed);
+        Some(&entry.value)
+    }
+
+    /// Keep a new entry and give back anything to release outside the lock.
+    /// At the limit, leave room for more misses before another walk.
+    fn insert(&mut self, key: MeshletKey, value: T, bytes: u64, frame: u64, generation: u64) -> Vec<T> {
+        debug_assert!(!self.entries.contains_key(&key));
+        if bytes > self.limit || generation != self.generation {
+            return vec![value];
+        }
+        let mut retired = Vec::new();
+        if self.bytes > self.limit - bytes {
+            let target = (self.limit - self.limit / 4).min(self.limit - bytes);
+            let mut oldest: Vec<_> = self.entries.iter()
+                .filter_map(|(&key, entry)| {
+                    let used_at = entry.used_at.load(Ordering::Relaxed);
+                    (used_at < frame).then_some((used_at, key))
+                })
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest {
+                if self.bytes <= target {
+                    break;
+                }
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.bytes -= entry.bytes;
+                    retired.push(entry.value);
+                }
+            }
+            // A frame whose working set fills the cache uses this buffer
+            // for its recording without displacing buffers it already used.
+            if self.bytes > self.limit - bytes {
+                retired.push(value);
+                return retired;
+            }
+        }
+        self.bytes += bytes;
+        self.entries.insert(key, MeshletCacheEntry { value, bytes, used_at: AtomicU64::new(frame) });
+        retired
+    }
+
+    fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.extract_if(|&(va, ..), _| lo <= va && va < hi)
+            .map(|(_, entry)| {
+                self.bytes -= entry.bytes;
+                entry.value
+            })
+            .collect()
+    }
+}
+
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for DecodedIb {}
 // SAFETY: as above.
@@ -1794,9 +1874,9 @@ struct HwRtManager {
     /// whose memory rays then walked (a lost card with no list of ours stopped; RTX 4080, 30 Nov 2026).
     /// Lock order: after `as_map`.
     shown: RwLock<HashMap<u64, Shown>>,
-    /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
+    /// Cache of decoded title meshlet index buffers, bounded in committed upload bytes.
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
-    decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
@@ -1929,6 +2009,15 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+    );
+    let (meshlets, meshlet_bytes) = {
+        let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.bytes)
+    };
+    tracing::info!(
+        "hardware RT meshlet index cache: {meshlets} buffers, {} MB kept of {} MB",
+        meshlet_bytes >> 20,
+        MESHLET_CACHE_BYTES >> 20,
     );
     let waiting = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
     // The card's count of instances masked for a BLAS not built yet, as of
@@ -2170,7 +2259,7 @@ impl HwRtManager {
             as_map_version: AtomicU64::new(1),
             shown: RwLock::new(HashMap::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
@@ -2685,13 +2774,15 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Option<(u64, u32)> {
         let key = (ib_va & !3, icount, vertex_count, flip_winding);
-        {
+        let frame = crate::frame::current();
+        let generation = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get(&key) {
+            if let Some(entry) = cache.get(&key, frame) {
                 list.keep(&entry.buffer);
                 return Some((entry.gpu_va, entry.icount));
             }
-        }
+            cache.generation
+        };
         let mut bytes = Vec::new();
         let (_, decoded_icount) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
@@ -2734,12 +2825,22 @@ impl HwRtManager {
                 icount: decoded_icount,
             })
         };
+        // A committed buffer uses a whole D3D12 placement unit even when
+        // its useful data is only a few hundred bytes.
+        let charge = width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+        let (entry, retired) = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(&key, frame) {
+                (existing.clone(), vec![entry])
+            } else {
+                let retired = cache.insert(key, entry.clone(), charge, frame, generation);
+                (entry, retired)
+            }
+        };
         list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount);
-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, entry);
+        drop(retired);
         STATS[9].fetch_add(1, Ordering::Relaxed);
-        Some(ret)
+        Some((entry.gpu_va, entry.icount))
     }
 
     fn emit_blas_wave(
@@ -4532,10 +4633,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
     // Nor are those evicted built again.
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
-    {
+    let stale = {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
-    }
+        ibs.forget(lo, hi)
+    };
+    drop(stale);
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
         vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
@@ -4714,6 +4816,45 @@ mod tests {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
         }
+    }
+
+    #[test]
+    fn the_meshlet_cache_releases_cold_buffers_and_keeps_hot_ones() {
+        use super::MeshletCache;
+
+        let allocation = 64 << 10;
+        let mut cache = MeshletCache::new(4 * allocation);
+        let generation = cache.generation;
+        let key = |va| (va, 3, 3, false);
+        for i in 1..=4 {
+            assert!(cache.insert(key(i), i, allocation, i, generation).is_empty());
+        }
+        assert_eq!(cache.get(&key(1), 5), Some(&1));
+        assert_eq!(cache.insert(key(5), 5, allocation, 5, generation), [2]);
+        assert!(cache.get(&key(2), 5).is_none());
+        assert_eq!(cache.get(&key(1), 5), Some(&1));
+        assert_eq!(cache.get(&key(3), 5), Some(&3));
+        assert_eq!(cache.get(&key(4), 5), Some(&4));
+        assert_eq!(cache.insert(key(6), 6, allocation, 5, generation), [6]);
+        assert!(cache.get(&key(6), 5).is_none());
+        assert_eq!(cache.bytes, 4 * allocation);
+    }
+
+    #[test]
+    fn the_meshlet_cache_releases_freed_ranges_and_skips_unusable_misses() {
+        use super::MeshletCache;
+
+        let allocation = 64 << 10;
+        let mut cache = MeshletCache::new(2 * allocation);
+        let key = (64, 3, 3, false);
+        let generation = cache.generation;
+        assert!(cache.insert(key, 1, allocation, 1, generation).is_empty());
+        assert_eq!(cache.forget(64, 128), [1]);
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.insert(key, 2, allocation, 2, generation), [2]);
+        assert_eq!(cache.insert(key, 3, 3 * allocation, 2, cache.generation), [3]);
+        assert!(cache.get(&key, 2).is_none());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
