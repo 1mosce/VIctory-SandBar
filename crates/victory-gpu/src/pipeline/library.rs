@@ -1692,13 +1692,18 @@ pub(crate) fn early_keys() -> HashSet<String> {
     used().clone().unwrap_or_default()
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
+/// A draw or dispatch requested the title pipeline with `key`: whether it
+/// was new to the early list (no earlier run, nor this one, drew with it).
+pub(crate) fn note_used(key: &str) -> bool {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
+    if set.contains(key) {
+        return false;
+    }
     if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    true
 }
 
 #[cfg(test)]
@@ -2222,5 +2227,13 @@ mod tests {
         assert!(!compacted.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
         assert!(!library_path.with_extension("tmp").exists());
+    }
+
+    /// A key is new to the early list once.
+    #[test]
+    fn a_used_key_is_new_once() {
+        assert!(note_used("a-used-key-is-new-once"));
+        assert!(!note_used("a-used-key-is-new-once"));
+        assert!(wanted_early("a-used-key-is-new-once"));
     }
 }
