@@ -1584,7 +1584,10 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
     let restart = s.contains_key("VICTORY_WARMUP_RESTART");
     let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
-    let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };
+    // Not forced (user, 2026-11-30): only F1's PRELOAD SHADERS preloads, or
+    // `--set VICTORY_FIRST_START_PRELOAD=1` for the old first-start preload.
+    let first_start = s.get("VICTORY_FIRST_START_PRELOAD").is_some_and(|v| v == "1");
+    let warmup_mark = if restart || named_cache || !first_start { None } else { warmup_mark(&home, &program) };
     let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
     if warmup_mark.is_some() {
         println!("First start of this version of victory.exe: preloading shaders before the game starts.");
