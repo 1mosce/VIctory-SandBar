@@ -934,6 +934,8 @@ fn sweep() {
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
+            // As the idle lists: a warm few stay for the next submissions.
+            trim_preludes(16);
         }
         trim_spare_uploads();
         trim_spare_chunks();
@@ -2429,8 +2431,42 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// The most preludes [`PRELUDES`] keeps: `VICTORY_PRELUDES_KEPT`, else 256,
+/// or 32 on a PC of less than 24 GiB of RAM (each pair costs the driver
+/// about 2.9 MB of the PC's memory, and more once its allocator grew).
+fn preludes_kept() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let found = std::env::var("VICTORY_PRELUDES_KEPT").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        crate::residency::scaled_default(found, 32, 256).min(4096) as usize
+    })
+}
+
+/// Under the PC's memory pressure: the preludes [`PRELUDES`] keeps, down to
+/// `keep`, the oldest allocators first. They were trimmed only by their cap,
+/// so a spike of lists left hundreds of allocators of the driver's memory
+/// for good. Returns how many went.
+pub(crate) fn trim_preludes(keep: usize) -> usize {
+    let gone: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() <= keep {
+            return 0;
+        }
+        // Newest allocators first: those past `keep` are the oldest.
+        kept.sort_by_key(|&(_, made)| std::cmp::Reverse(made));
+        kept.drain(keep..).collect()
+    };
+    let n = gone.len();
+    PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
+    // Released outside the lock.
+    drop(gone);
+    n
+}
+
+/// The preludes [`PRELUDES`] keeps now, for the memory line.
+pub(crate) fn preludes_idle() -> usize {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -11535,7 +11571,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
