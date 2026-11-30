@@ -85,6 +85,12 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// What this pipeline was waited for so far, in milliseconds
+    /// ([`wait_once`]): its draws stop waiting once its once-cap is spent.
+    /// Approximate under races (two threads may wait on it at once, each
+    /// taking what was left): the cap bounds the blast radius, not the
+    /// accounting.
+    waited_ms: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -371,6 +377,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            waited_ms: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -1085,6 +1092,34 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
     left
 }
 
+/// `VICTORY_PIPELINE_WAIT_ONCE_MS=<ms>`: the most one pipeline is waited for
+/// in the whole run, passes over the screen included; past the cap its draws
+/// are dropped at once while the workers build it. The frame's budget is
+/// shared by what asks in a frame, so a slow pipeline bound every frame takes
+/// it again every frame (fxceless/victory-fork#1181: a median of 761 ms a
+/// frame, 1.3 fps, under vkd3d-proton), and re-waits nearly never pay: every
+/// screen wait that ran out its 10 s once ran out again (55 waits, 550 s; 34
+/// of the 43 waits after such a one too), while every wait under 5 s got its
+/// pipeline. Off (unset or 0): the frame's budget alone, as before.
+fn wait_once() -> Option<Duration> {
+    static ONCE: OnceLock<Option<Duration>> = OnceLock::new();
+    *ONCE.get_or_init(|| wait_once_from(std::env::var("VICTORY_PIPELINE_WAIT_ONCE_MS").ok().as_deref()))
+}
+
+/// See [`wait_once`].
+fn wait_once_from(asked: Option<&str>) -> Option<Duration> {
+    let ms = asked?.trim().parse::<u64>().ok()?;
+    (ms > 0).then_some(Duration::from_millis(ms))
+}
+
+/// What is left of a pipeline's once-wait (`None`: no once-cap).
+fn wait_once_left(cap: Option<Duration>, waited_ms: u64) -> Option<Duration> {
+    cap.map(|cap| cap.saturating_sub(Duration::from_millis(waited_ms)))
+}
+
+/// Pipelines whose once-wait is spent ([`wait_once`]), since the start.
+static WAITED_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
@@ -1094,6 +1129,13 @@ fn wait(p: &Pending, frame: u64) {
     let budget = if screen { screen_budget() } else { wait_budget() };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
+        return;
+    }
+    // A pipeline whose once-wait is spent is not waited for again: its draws
+    // drop at once while the workers build it.
+    let once = wait_once();
+    let once_left = wait_once_left(once, p.waited_ms.load(Ordering::Relaxed));
+    if once_left.is_some_and(|left| left.is_zero()) {
         return;
     }
     if !screen
@@ -1110,6 +1152,8 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        // (Within what is left of its once-wait too.)
+        let room = [room, once_left].into_iter().flatten().min();
         reserve_wait(&mut spent, frame, budget, room, shared)
     };
     if left.is_zero() {
@@ -1126,6 +1170,20 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    let before = p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if let Some(cap) = once
+        && Duration::from_millis(before) < cap
+        && Duration::from_millis(before) + waited >= cap
+    {
+        // Its last wait: from the next bind on its draws drop at once.
+        let n = WAITED_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "pipelines whose once-wait is spent: they build on the workers, their draws dropped until made (VICTORY_PIPELINE_WAIT_ONCE_MS)"
+            );
+        }
+    }
     if screen
         && timed_out
         && screen_wait_once()
@@ -2766,5 +2824,49 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    /// `VICTORY_PIPELINE_WAIT_ONCE_MS`: unset or 0 is no once-cap (the
+    /// frame's budget alone); a number of milliseconds is one pipeline's
+    /// wait for the whole run.
+    #[test]
+    fn wait_once_is_off_unless_asked() {
+        assert_eq!(wait_once_from(None), None);
+        assert_eq!(wait_once_from(Some("0")), None);
+        assert_eq!(wait_once_from(Some("x")), None);
+        assert_eq!(
+            wait_once_from(Some("100")),
+            Some(Duration::from_millis(100))
+        );
+    }
+
+    /// What is left of a pipeline's once-wait: the cap less what it already
+    /// waited, never below zero; without the switch, nothing to subtract from.
+    #[test]
+    fn the_once_cap_is_spent_once() {
+        let cap = Some(Duration::from_millis(100));
+        assert_eq!(wait_once_left(None, 1000), None);
+        assert_eq!(wait_once_left(cap, 0), Some(Duration::from_millis(100)));
+        assert_eq!(wait_once_left(cap, 40), Some(Duration::from_millis(60)));
+        assert_eq!(wait_once_left(cap, 100), Some(Duration::ZERO));
+        assert_eq!(
+            wait_once_left(cap, 150),
+            Some(Duration::ZERO),
+            "a wait that ran long does not go negative"
+        );
+    }
+
+    /// A pipeline's waits accumulate across frames, so the wait that reaches
+    /// the cap is its last: `wait` refuses it at once from then on.
+    #[test]
+    fn a_pipelines_waits_accumulate_toward_the_cap() {
+        let p = Pending::new(Vec::new(), None);
+        let cap = wait_once_from(Some("100"));
+        let left = || wait_once_left(cap, p.waited_ms.load(Ordering::Relaxed));
+        assert_eq!(left(), Some(Duration::from_millis(100)));
+        p.waited_ms.fetch_add(40, Ordering::Relaxed);
+        assert_eq!(left(), Some(Duration::from_millis(60)));
+        p.waited_ms.fetch_add(60, Ordering::Relaxed);
+        assert_eq!(left(), Some(Duration::ZERO));
     }
 }
