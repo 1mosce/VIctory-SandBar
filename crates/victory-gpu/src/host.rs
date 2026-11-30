@@ -937,6 +937,7 @@ fn sweep() {
             // As the idle lists: a warm few stay for the next submissions.
             trim_preludes(16);
         }
+        optimize_heaps(now);
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::sweep_read_backs();
@@ -3873,6 +3874,41 @@ pub(crate) fn drop_spare_chunks() {
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`spare_trim_to`]'s line, over both pools).
 /// Returns the bytes freed; zero if the pools were already empty.
+/// Under the PC's memory pressure, at most every ten seconds: the process's
+/// heaps give back the free memory they keep (`HeapOptimizeResources`, all
+/// heaps). The layer's heap held 3.3 GB in 3.6 million blocks on a 16 GB PC,
+/// with 600 MB more committed and free, while the PC had 50 MB of RAM free.
+/// `VICTORY_HEAP_OPTIMIZE=0`: not.
+fn optimize_heaps(now: u64) {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_OPTIMIZE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000 {
+        return;
+    }
+    LAST.store(now.max(1), Ordering::Relaxed);
+    #[repr(C)]
+    struct Info {
+        version: u32,
+        flags: u32,
+    }
+    let info = Info { version: 1, flags: 0 };
+    // SAFETY: a null heap handle asks for every heap of the process; the
+    // structure is the documented version-1 HEAP_OPTIMIZE_RESOURCES_INFORMATION.
+    unsafe {
+        windows_sys::Win32::System::Memory::HeapSetInformation(
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Memory::HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<Info>(),
+        );
+    }
+}
+
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
     let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
