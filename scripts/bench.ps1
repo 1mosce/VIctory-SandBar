@@ -22,6 +22,19 @@ showed, and -FrameGen off, the default, keeps it off). The frame log
 (`victory_gpu::framelog: frame times`) is a line every 5 s with every frame's
 length in tenths of a millisecond, written by diagnostics builds only.
 
+Smoothness and flicker, for what frame times do not show (a run with a good
+median and p99 can still stop for 300 ms twice a minute, or show a wrong
+frame on time). Diagnostics builds write a `smoothness:` line a second
+(host/smooth.rs: every present we issue stamped, gaps over 150 ms counted as
+pauses, over 50 ms and twice the running median as hitches, the mean
+frame-to-frame change, and DXGI's own statistics of when frames reached the
+screen); the summary gives pauses and hitches per minute, the longest gap,
+the variability and the ten worst gaps (seconds into the run, to line up
+with the log). With -Flicker (VICTORY_FLICKER_DETECT=1) every presented
+frame is also shrunk on the card and judged (host/flicker.rs): A-B-A
+flicker, black flashes and frozen frames per minute, the ten worst events,
+and their frames as PGMs in the run folder's flicker\.
+
 The title is started as `victory play <exe> --dlss .. --set ..`: the
 launcher's settings (ray tracing, the pipeline book, ...) with the options
 below on top. `play` clears every other VICTORY_* variable, so the run's own
@@ -97,6 +110,10 @@ param(
     # VICTORY_PIPELINE_BOOK: write down the pipelines the title makes (for
     # `victory warm`).
     [ValidateSet('on', 'off')][string]$PipelineBook = 'on',
+    # Flicker detection (VICTORY_FLICKER_DETECT=1): each presented frame shrunk
+    # on the card and judged for flicker, black flashes and frozen frames; the
+    # frames of the first events go to the run folder's flicker\.
+    [switch]$Flicker,
     # Run although the F1 menu's saved choices differ from these options.
     [switch]$AllowMenuFile,
     # Seconds measured, after -Warmup, from the world's first frame.
@@ -182,6 +199,10 @@ $timesRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::framelog: frame times: .*?; 
 $dlssRe = [regex]'^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS per frame: (?<up>[\d.]+) upscalings by DLSS'
 $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS Frame Generation: (?<on>\d+) presents with it on, ' +
     '(?<off>\d+) off, (?<shown>\d+) frames shown by it')
+# Smoothness and flicker, about once a second (host/smooth.rs, host/flicker.rs): `name=value` fields,
+# `t` the seconds since the first present, `events` a list of `<t>:<ms or kind>:<p|h or tiles>`.
+$smoothRe = [regex]'^(?<ts>\S+Z)\s+INFO \S+: smoothness: (?<kv>t=.*)$'
+$flickerRe = [regex]'^(?<ts>\S+Z)\s+INFO \S+: flicker: (?<kv>t=.*)$'
 # Frame lines are grouped by draws: scenes of different weight differ more
 # than switches do, so runs are compared band by band.
 $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [int]::MaxValue))
@@ -250,6 +271,72 @@ function Get-Percentile([double[]]$values, [double]$p) {
     return $sorted[[int][math]::Min($sorted.Count - 1, [math]::Ceiling($p * $sorted.Count) - 1)]
 }
 
+# A smoothness or flicker line's `name=value` fields.
+function Read-Fields([string]$text) {
+    $kv = @{}
+    foreach ($token in ($text.Trim() -split '\s+')) {
+        $k, $v = $token -split '=', 2
+        if ($null -ne $v) { $kv[$k] = $v }
+    }
+    return $kv
+}
+
+# A field's number, or $null ('-': not known).
+function Get-Num($value) {
+    $d = 0.0
+    if ($null -ne $value -and [double]::TryParse("$value", [Globalization.NumberStyles]::Float, $invariant, [ref]$d)) { return $d }
+    return $null
+}
+
+# The sum of a field over lines, the fields not known left out.
+function Get-FieldSum($lines, [string]$name) {
+    $values = @($lines | ForEach-Object { Get-Num $_.f[$name] } | Where-Object { $null -ne $_ })
+    if (-not $values.Count) { return $null }
+    return ($values | Measure-Object -Sum).Sum
+}
+
+function Get-FieldMax($lines, [string]$name) {
+    $values = @($lines | ForEach-Object { Get-Num $_.f[$name] } | Where-Object { $null -ne $_ })
+    if (-not $values.Count) { return $null }
+    return ($values | Measure-Object -Maximum).Maximum
+}
+
+# Minutes the lines cover: from the first one's `t` to the last's, and the second before the first.
+function Get-Minutes($lines) {
+    if (-not $lines.Count) { return $null }
+    $t0 = Get-Num $lines[0].f['t']
+    $t1 = Get-Num $lines[-1].f['t']
+    if ($null -eq $t0 -or $null -eq $t1) { return $null }
+    return ($t1 - $t0 + 1) / 60
+}
+
+# The events a line names, each with its seconds into the run (from the log's first line): the line's
+# own time less its `t`, plus the event's.
+function Get-Events($lines, [datetime]$start) {
+    foreach ($l in $lines) {
+        $tl = Get-Num $l.f['t']
+        $list = $l.f['events']
+        if ($null -eq $tl -or -not $list -or $list -eq '-') { continue }
+        foreach ($e in ($list -split ',')) {
+            $p = $e -split ':'
+            if ($p.Count -lt 3) { continue }
+            $te = Get-Num $p[0]
+            if ($null -eq $te) { continue }
+            [pscustomobject]@{
+                s     = [math]::Round(($l.at.AddSeconds($te - $tl) - $start).TotalSeconds, 1)
+                raw   = $p[1]
+                value = Get-Num $p[1]
+                tag   = $p[2]
+            }
+        }
+    }
+}
+
+function Get-PerMinute($count, $minutes) {
+    if ($null -eq $count -or -not $minutes) { return $null }
+    return [math]::Round($count / $minutes, 2)
+}
+
 function Get-Median([double[]]$values) {
     if ($values.Count -eq 0) { return $null }
     $sorted = [double[]]($values | Sort-Object)
@@ -268,6 +355,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
+    $smoothLines = New-Object System.Collections.Generic.List[object]
+    $flickerLines = New-Object System.Collections.Generic.List[object]
     $first = $null
     # Opened sharing writes: a title that did not exit when stopped still holds
     # its log open, and ReadLines then threw and the run had no summary (2 of
@@ -307,6 +396,22 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             })
             continue
         }
+        $s = $smoothRe.Match($line)
+        if ($s.Success) {
+            $smoothLines.Add([pscustomobject]@{
+                at = [datetime]::Parse($s.Groups['ts'].Value, $invariant).ToUniversalTime()
+                f  = Read-Fields $s.Groups['kv'].Value
+            })
+            continue
+        }
+        $fk = $flickerRe.Match($line)
+        if ($fk.Success) {
+            $flickerLines.Add([pscustomobject]@{
+                at = [datetime]::Parse($fk.Groups['ts'].Value, $invariant).ToUniversalTime()
+                f  = Read-Fields $fk.Groups['kv'].Value
+            })
+            continue
+        }
         $m = $lineRe.Match($line)
         if ($m.Success) {
             $row = [ordered]@{ at = [datetime]::Parse($m.Groups['ts'].Value, $invariant).ToUniversalTime() }
@@ -324,6 +429,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $window = @()
     $dlssWin = @()
     $fgWin = @()
+    $smoothWin = @()
+    $flickerWin = @()
     $frameTimes = [double[]]@()
     $load = [ordered]@{}
     if ($world) {
@@ -335,6 +442,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $frameTimes = [double[]]@($times | Where-Object { $_.at -ge $from -and $_.at -le $to } | ForEach-Object { $_.each })
         $dlssWin = @($dlssLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $fgWin = @($fgLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $smoothWin = @($smoothLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
+        $flickerWin = @($flickerLines | Where-Object { $_.at -ge $from -and $_.at -le $to })
         $samplesPath = Join-Path $dir 'samples.csv'
         if (Test-Path -LiteralPath $samplesPath) {
             $samples = @(Import-Csv -LiteralPath $samplesPath | Where-Object {
@@ -394,6 +503,67 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $fgOn = ($fgWin | Measure-Object -Property on -Sum).Sum
     $fgOff = ($fgWin | Measure-Object -Property off -Sum).Sum
     $fgShown = ($fgWin | Measure-Object -Property shown -Sum).Sum
+    # Pauses, hitches and their variability (smoothness lines), flicker (flicker lines, with -Flicker).
+    $smooth = $null
+    if ($smoothWin.Count) {
+        $minutes = Get-Minutes $smoothWin
+        $presents = Get-FieldSum $smoothWin 'presents'
+        $pauses = Get-FieldSum $smoothWin 'pauses'
+        $hitches = Get-FieldSum $smoothWin 'hitches'
+        # The mean frame-to-frame change, weighed by each line's presents.
+        $weighed = ($smoothWin | ForEach-Object {
+            $v = Get-Num $_.f['var_ms']; $n = Get-Num $_.f['presents']
+            if ($null -ne $v -and $null -ne $n) { $v * $n }
+        } | Measure-Object -Sum).Sum
+        $displayWin = @($smoothWin | Where-Object { $_.f['display'] -eq 'dxgi' })
+        $start = if ($first) { $first } else { $smoothWin[0].at }
+        $gaps = @(Get-Events $smoothWin $start | Sort-Object value -Descending | Select-Object -First 10 | ForEach-Object {
+            [ordered]@{ s = $_.s; ms = $_.value; kind = $(if ($_.tag -eq 'p') { 'pause' } else { 'hitch' }) } })
+        $smooth = [ordered]@{
+            lines              = $smoothWin.Count
+            minutes            = if ($minutes) { [math]::Round($minutes, 2) } else { $null }
+            presents           = $presents
+            title_frames       = Get-FieldSum $smoothWin 'title_frames'
+            repeated           = Get-FieldSum $smoothWin 'repeated'
+            generated          = Get-FieldSum $smoothWin 'generated'
+            pauses             = $pauses
+            pauses_per_min     = Get-PerMinute $pauses $minutes
+            hitches            = $hitches
+            hitches_per_min    = Get-PerMinute $hitches $minutes
+            longest_gap_ms     = Get-FieldMax $smoothWin 'longest_ms'
+            variability_ms     = if ($presents -and $null -ne $weighed) { [math]::Round($weighed / $presents, 2) } else { $null }
+            display_lines      = $displayWin.Count
+            display_longest_ms = Get-FieldMax $displayWin 'display_longest_ms'
+            held_refreshes     = Get-FieldSum $displayWin 'held'
+            dropped_presents   = Get-FieldSum $displayWin 'dropped'
+            worst              = $gaps
+        }
+    }
+    $flicker = $null
+    if ($flickerWin.Count) {
+        $minutes = Get-Minutes $flickerWin
+        $start = if ($first) { $first } else { $flickerWin[0].at }
+        $kinds = @{ f = 'flicker'; b = 'black flash'; z = 'frozen' }
+        # The worst: most tiles first (a frozen frame names none).
+        $worst = @(Get-Events $flickerWin $start | Sort-Object @{ Expression = { [double]$_.tag }; Descending = $true }, s |
+            Select-Object -First 10 | ForEach-Object { [ordered]@{ s = $_.s; kind = $kinds[$_.raw]; tiles = [int]$_.tag } })
+        $counts = @{}
+        foreach ($n in 'frames', 'judged', 'skipped', 'flicker', 'black', 'frozen') { $counts[$n] = Get-FieldSum $flickerWin $n }
+        $flicker = [ordered]@{
+            lines          = $flickerWin.Count
+            minutes        = if ($minutes) { [math]::Round($minutes, 2) } else { $null }
+            frames         = $counts.frames
+            judged         = $counts.judged
+            skipped        = $counts.skipped
+            flicker        = $counts.flicker
+            flicker_per_min = Get-PerMinute $counts.flicker $minutes
+            black          = $counts.black
+            black_per_min  = Get-PerMinute $counts.black $minutes
+            frozen         = $counts.frozen
+            frozen_per_min = Get-PerMinute $counts.frozen $minutes
+            worst          = $worst
+        }
+    }
     $asked = $facts.config
     if ($asked -and $window.Count) {
         if ($asked.dlss -eq 'off' -and $dlssUp -gt 0.5) { $notes.Add('DLSS was asked off but the log shows it upscaling') }
@@ -433,6 +603,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         low01_fps       = if ($p999) { [math]::Round(1000 / $p999, 1) } else { $null }
         dlss_upscalings_per_frame = $dlssUp
         framegen        = [ordered]@{ presents_on = $fgOn; presents_off = $fgOff; frames_shown = $fgShown }
+        smoothness      = $smooth
+        flicker         = $flicker
         bands           = @($bandRows)
         load            = $load
         untranslated    = $untranslated.Count
@@ -475,6 +647,38 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         }
     } else {
         $md.Add('- p99 frame time: - (no frame times in the log; the frame log is on by default in diagnostics builds)')
+    }
+    if ($smooth) {
+        $md.Add('- smoothness: ' + (Format-Number $smooth.pauses_per_min) + ' pauses (gaps over 150 ms) a minute, ' +
+            (Format-Number $smooth.hitches_per_min) + ' hitches (over 50 ms and twice the median) a minute, longest gap ' +
+            (Format-Number $smooth.longest_gap_ms) + ' ms, frame-to-frame variability ' + (Format-Number $smooth.variability_ms) +
+            ' ms; ' + (Format-Number $smooth.presents) + ' presents (' + (Format-Number $smooth.title_frames) + ' title frames, ' +
+            (Format-Number $smooth.repeated) + ' repeated, ' + (Format-Number $smooth.generated) + ' generated by the swap chain)')
+        if ($smooth.display_lines) {
+            $md.Add('- on the screen (DXGI, ' + $smooth.display_lines + ' of ' + $smooth.lines + ' lines): longest ' +
+                (Format-Number $smooth.display_longest_ms) + ' ms between new images, ' + (Format-Number $smooth.held_refreshes) +
+                ' refreshes held, ' + (Format-Number $smooth.dropped_presents) + ' presents dropped')
+        } else {
+            $md.Add('- on the screen: - (DXGI gave no frame statistics)')
+        }
+        if ($smooth.worst.Count) {
+            $md.Add('- worst gaps (s into the run: ms): ' + (($smooth.worst | ForEach-Object {
+                (Format-Number $_.s) + ': ' + (Format-Number $_.ms) + ' (' + $_.kind + ')' }) -join ', '))
+        }
+    } else {
+        $md.Add('- smoothness: - (no smoothness lines; diagnostics builds write them unless VICTORY_SMOOTHNESS=0)')
+    }
+    if ($flicker) {
+        $md.Add('- flicker: ' + (Format-Number $flicker.flicker_per_min) + ' A-B-A events a minute, ' +
+            (Format-Number $flicker.black_per_min) + ' black flashes a minute, ' + (Format-Number $flicker.frozen_per_min) +
+            ' frozen frames a minute (' + (Format-Number $flicker.frames) + ' frames read, ' + (Format-Number $flicker.judged) +
+            ' judged, ' + (Format-Number $flicker.skipped) + ' skipped)')
+        if ($flicker.worst.Count) {
+            $md.Add('- worst flicker (s into the run: kind, tiles of 144; frames in flicker\): ' + (($flicker.worst | ForEach-Object {
+                (Format-Number $_.s) + ': ' + $_.kind + ', ' + $_.tiles }) -join '; '))
+        }
+    } elseif ($facts.config -and $facts.config.flicker_detect -eq 'on') {
+        $md.Add('- flicker: - (asked for, but no flicker lines in the window)')
     }
     $md.Add('- by draws per frame (median frame line; IQR of ms/frame; frame lines): ' +
         (($bandRows | Where-Object { $_.lines } | ForEach-Object {
@@ -590,6 +794,11 @@ if ($FrameGen -eq 'off') {
     $playSet['VICTORY_FRAMEGEN'] = '0'
     $playSet['VICTORY_FRAMEGEN_X'] = '0'
 }
+if ($Flicker) {
+    $playSet['VICTORY_FLICKER_DETECT'] = '1'
+    # (The run folder, checked above to be outside the repository: the frames are the game's.)
+    $playSet['VICTORY_FLICKER_DIR'] = Join-Path $Out 'flicker'
+}
 $routeHash = $null
 if ($Route) {
     $text = if (Test-Path -LiteralPath $Route -PathType Leaf) { Get-Content -Raw -LiteralPath $Route } else { $Route }
@@ -613,6 +822,7 @@ $config = [ordered]@{
     dlss             = $Dlss
     frame_generation = $FrameGen
     pipeline_book    = $PipelineBook
+    flicker_detect   = $(if ($Flicker) { 'on' } else { 'off' })
     route            = $(if (-not $Route) { $null } elseif (Test-Path -LiteralPath $Route -PathType Leaf) { "$(Split-Path -Leaf $Route) ($routeHash)" } else { "inline ($routeHash)" })
 }
 

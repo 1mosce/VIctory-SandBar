@@ -7626,6 +7626,12 @@ pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
 pub(crate) mod place;
 mod pacing;
+mod smooth;
+// Its judging is tested in every build; the present path that drives it is
+// in diagnostics builds only, so without them the driving half is unused.
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod flicker;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -16395,6 +16401,11 @@ struct Presenter {
     present_refused: bool,
     /// The swap chain's own queue (`VICTORY_PRESENT_QUEUE=1`), if it was made on one.
     own: Option<present_aside::Own>,
+    /// When each present was issued and shown ([`smooth`]).
+    smooth: Option<smooth::Smoothness>,
+    /// What each present shows, shrunk and judged ([`flicker`]).
+    #[cfg(feature = "diagnostics")]
+    flicker: Option<flicker::Detector>,
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -17640,6 +17651,10 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
+            // What the screen will show of the title's, before our own
+            // panel, notice, advisor and menu go over it (`VICTORY_FLICKER_DETECT=1`).
+            #[cfg(feature = "diagnostics")]
+            let flicker_slot = p.flicker.as_mut().and_then(|d| d.record(self, list, &back, format, (width, height), frame));
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
@@ -17699,6 +17714,10 @@ impl Host {
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
             }
+            #[cfg(feature = "diagnostics")]
+            if let (Some(detector), Some(slot)) = (p.flicker.as_mut(), flicker_slot) {
+                detector.sent(slot, flown);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             // The list was run and waited for (`read_now`): the rows are there.
@@ -17731,6 +17750,7 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
+            let issued = Instant::now();
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)
@@ -17754,6 +17774,19 @@ impl Host {
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
+            if let Some(smooth) = p.smooth.as_mut() {
+                let count = p.swap_chain.GetLastPresentCount().ok();
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                let display = p.swap_chain.GetFrameStatistics(&mut stats).ok().map(|()| smooth::Shown {
+                    present: stats.PresentCount,
+                    present_refresh: stats.PresentRefreshCount,
+                    sync_refresh: stats.SyncRefreshCount,
+                    sync_qpc: stats.SyncQPCTime,
+                });
+                if let Some(line) = smooth.present(issued, frame, count, display, p.presents_tearing) {
+                    tracing::info!("{line}");
+                }
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.advisor.frame();
@@ -17868,7 +17901,7 @@ impl Host {
                     Count: 1,
                     Quality: 0,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | flicker_usage(),
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
@@ -17937,9 +17970,28 @@ impl Host {
                 presents_tearing: tearing,
                 present_refused: false,
                 own,
+                smooth: smooth::on().then(|| {
+                    let mut hz = 0i64;
+                    // (A plain query into a local, in the block's `unsafe`.)
+                    windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz);
+                    smooth::Smoothness::new(hz)
+                }),
+                #[cfg(feature = "diagnostics")]
+                flicker: flicker::Detector::asked(),
             })
         }
     }
+}
+
+/// With `VICTORY_FLICKER_DETECT=1` ([`flicker`]) a shader reads each back
+/// buffer, so the swap chain is asked for buffers shaders may read; without
+/// it, nothing about the swap chain changes.
+fn flicker_usage() -> DXGI_USAGE {
+    #[cfg(feature = "diagnostics")]
+    if crate::asked_for!("VICTORY_FLICKER_DETECT") {
+        return DXGI_USAGE_SHADER_INPUT;
+    }
+    DXGI_USAGE(0)
 }
 
 /// The system's own Alt+Enter (a switch to exclusive full screen) is not
