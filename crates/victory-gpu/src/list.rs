@@ -1490,6 +1490,147 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Region copies into placed twins of another format family than their
+/// source, since the start: through a buffer (a texture source), retagged
+/// (a buffer source) ([`twin_plan`]).
+#[cfg(windows)]
+pub(crate) static TWIN_ACROSS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// How a region copy into a placed twin is recorded ([`twin_plan`]).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum TwinPlan {
+    /// As the title's copy (the twin's format is of the source's family).
+    Direct,
+    /// From the title's buffer, its footprint tagged with the twin's format.
+    Retag(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT),
+    /// The source subresource into a buffer laid out as `footprint` (the
+    /// source's format), then from there into the twin (its own format).
+    Through {
+        footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        bytes: u64,
+        twin: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    },
+    /// Not recorded: across families, and no layout for the buffer.
+    Left,
+}
+
+/// How to copy `from` into a placed twin of host format `twin` (#452,
+/// #3901). D3D12 refuses a copy between formats of two families, block
+/// formats included (BC3_UNORM_SRGB into BC7_UNORM_SRGB: the list's Close
+/// fails with E_INVALIDARG and the device is lost with it), though the twin
+/// lies over the destination's memory on the console and the bytes are the
+/// same. A copy through a buffer is allowed when each half names its own
+/// texture's format, as is one from a buffer tagged with the twin's format.
+/// `from_desc` is the source texture's (none for a buffer source). Formats
+/// whose elements differ in size are copied as before.
+#[cfg(windows)]
+fn twin_plan(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    twin: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    from: &windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    from_desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
+) -> TwinPlan {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let buffer = from.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    let format = match (buffer, from_desc) {
+        // SAFETY: a footprint location holds a footprint.
+        (true, _) => unsafe { from.Anonymous.PlacedFootprint.Footprint.Format },
+        (false, Some(desc)) => desc.Format,
+        (false, None) => return TwinPlan::Direct,
+    };
+    let (a, b) = (format.0 as u32, twin.0 as u32);
+    use crate::resource::{element, family};
+    // Depth with stencil (two planes) and the 2x1-block formats: their
+    // footprints are not laid out by `element`; as before.
+    let planar = |f: u32| matches!(f, 19..=22 | 44..=47 | 68 | 69 | 118..=120);
+    if a == b || family(a) == family(b) || element(a).is_none() || element(a) != element(b) || planar(a) || planar(b) {
+        return TwinPlan::Direct;
+    }
+    if buffer {
+        return TwinPlan::Retag(twin);
+    }
+    let Some(desc) = from_desc else { return TwinPlan::Direct };
+    // SAFETY: a texture location holds a subresource index.
+    let sub = unsafe { from.Anonymous.SubresourceIndex };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut bytes = 0;
+    // SAFETY: plain query for one subresource.
+    unsafe { device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes)) };
+    if bytes == 0 || bytes == u64::MAX {
+        return TwinPlan::Left;
+    }
+    TwinPlan::Through { footprint, bytes, twin }
+}
+
+/// Records the copy of `from` (`region` of it, or all) into twin `to` at
+/// `at` as `plan` says; `buffer` (common, `bytes` of [`TwinPlan::Through`]
+/// at least) is left common. The twin is in the copy destination state and
+/// a texture source in the copy source state.
+///
+/// # Safety
+/// An open list; live resources in both locations and `buffer`.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)] // a copy's own arguments, and how
+unsafe fn twin_record(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    barrier: &mut dyn FnMut(&[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER]),
+    to: &windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    at: [u32; 3],
+    from: &windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    region: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+    plan: TwinPlan,
+    buffer: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let [x, y, z] = at;
+    match (plan, buffer) {
+        // SAFETY: the caller's.
+        (TwinPlan::Direct, _) => unsafe { list.CopyTextureRegion(to, x, y, z, from, region) },
+        (TwinPlan::Retag(format), _) => {
+            // SAFETY: a bitwise copy of the location; it holds no reference
+            // of its own (`ManuallyDrop`).
+            let mut from = unsafe { std::ptr::read(from) };
+            from.Anonymous.PlacedFootprint.Footprint.Format = format;
+            // SAFETY: the caller's; the same bytes, named in the twin's format.
+            unsafe { list.CopyTextureRegion(to, x, y, z, &from, region) }
+        }
+        (TwinPlan::Through { footprint, twin, .. }, Some(buffer)) => {
+            let middle = |format| {
+                let mut part = footprint;
+                part.Footprint.Format = format;
+                D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: part },
+                }
+            };
+            use crate::host::transition;
+            barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            // The whole source subresource, as the source's format lays it out
+            // ... (SAFETY: the caller's; the buffer holds the footprint) ...
+            unsafe { list.CopyTextureRegion(&middle(footprint.Footprint.Format), 0, 0, 0, from, None) };
+            barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            // ... then the title's region of it (the same coordinates) into
+            // the twin, the same bytes named in the twin's format. A box on a
+            // block format's footprint covers whole blocks: one that ended at
+            // the edge of a small level (2 of 2x2) ends at the footprint's.
+            let block = crate::resource::element(twin.0 as u32).map_or(1, |(_, w)| w as u32);
+            // SAFETY: the title's box, or null.
+            let region = region.and_then(|b| unsafe { b.as_ref() }).map(|b| D3D12_BOX {
+                right: b.right.next_multiple_of(block).min(footprint.Footprint.Width.max(b.right)),
+                bottom: b.bottom.next_multiple_of(block).min(footprint.Footprint.Height.max(b.bottom)),
+                ..*b
+            });
+            // SAFETY: the caller's.
+            unsafe { list.CopyTextureRegion(to, x, y, z, &middle(twin), region.as_ref().map(std::ptr::from_ref)) };
+            barrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        (TwinPlan::Through { .. }, None) | (TwinPlan::Left, _) => {}
+    }
+}
+
 /// The steps of one [`copy_texture_region`], timed: a read back whole; the
 /// source (its upload or the footprint's buffer); the destination's first
 /// contents (zeros or its upload); its levels on demand; the states and the
@@ -1745,6 +1886,8 @@ extern "system" fn copy_texture_region(
             return;
         }
         let mut from = src;
+        // The source's host texture, as recorded below (twins read its description).
+        let mut source_texture = None;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
@@ -1783,6 +1926,7 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            source_texture = Some(texture);
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1923,22 +2067,67 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            // A twin of another format family than the source: through a
+            // buffer, or the title's buffer retagged (`twin_plan`). Left out
+            // when no buffer is had (the copy as it is would fail the list).
+            let Some(host) = crate::host::host() else { continue };
+            // SAFETY: a live texture.
+            let twin_format = unsafe { other.GetDesc() }.Format;
+            // SAFETY: a live texture (the one `from` names).
+            let from_desc = source_texture.map(|t| unsafe { t.GetDesc() });
+            // SAFETY: a bitwise copy of the host layout (asserted above); it
+            // holds no reference of its own (`ManuallyDrop`).
+            let from_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const from).cast()) };
+            let plan = twin_plan(&host.device, twin_format, &from_location, from_desc.as_ref());
+            let middle = match plan {
+                TwinPlan::Through { bytes, .. } => match list.copy_scratch(bytes) {
+                    Some(buffer) => Some(buffer),
+                    None => {
+                        crate::resource::twin_copy_left_out(twin, twin_sub, "no buffer for a copy across format families");
+                        continue;
+                    }
+                },
+                TwinPlan::Left => {
+                    crate::resource::twin_copy_left_out(twin, twin_sub, "across format families, no layout for a buffer");
+                    continue;
+                }
+                _ => None,
+            };
+            if !matches!(plan, TwinPlan::Direct) {
+                let n = TWIN_ACROSS[usize::from(matches!(plan, TwinPlan::Retag(_)))].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        copies = n,
+                        // SAFETY: a footprint location (no description) holds a footprint.
+                        source = from_desc.map_or_else(|| unsafe { from_location.Anonymous.PlacedFootprint.Footprint.Format.0 as u32 }, |d| d.Format.0 as u32),
+                        twin = twin_format.0 as u32,
+                        through_a_buffer = middle.is_some(),
+                        "a copy into a placed twin of another format family (#452)"
+                    );
+                }
+            }
             crate::texture::host_written(twin);
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
             location.resource = other.as_raw().cast_const().cast();
             location.footprint.offset = u64::from(host_sub);
-            // SAFETY: as above; the twin's subresource is as large as the
-            // destination's (`crate::resource::host_target`).
+            // SAFETY: a bitwise copy of the host layout, as `from_location`.
+            let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
+            // SAFETY: the open list; barriers on the list's own buffer.
+            let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
+            // SAFETY: as above; the twin is laid out as the destination, and
+            // the buffer is the list's until it has run.
             unsafe {
-                list.list.CopyTextureRegion(
-                    (&raw const location).cast(),
-                    x,
-                    y,
-                    z,
-                    (&raw const from).cast(),
+                twin_record(
+                    &list.list,
+                    &mut barrier,
+                    &to_location,
+                    [x, y, z],
+                    &from_location,
                     host_box,
+                    plan,
+                    middle.as_ref(),
                 )
             };
         }
@@ -5083,5 +5272,324 @@ mod bar_scratch_tests {
         assert!(g.buffers.is_empty() && g.globals.is_empty() && g.uavs.is_empty());
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+}
+
+/// Copies into placed twins of another block-format family (#452): D3D12
+/// refuses them as the title records them, and [`twin_plan`] and
+/// [`twin_record`] take them through a buffer (or retag the title's buffer).
+/// Recorded on the card `VICTORY_ADAPTER` names.
+#[cfg(all(test, windows))]
+mod twin_family_tests {
+    use super::{TwinPlan, twin_plan, twin_record};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::core::Interface;
+
+    /// The title's texture (BC3_UNORM_SRGB, 1024x1024, 11 levels) and the
+    /// twin it copies levels 2.. into (256x256, BC7_UNORM_SRGB; seen with 7
+    /// levels, here all 9 down to 1x1).
+    const SOURCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_BC3_UNORM_SRGB;
+    const TWIN_FORMAT: DXGI_FORMAT = DXGI_FORMAT_BC7_UNORM_SRGB;
+    const FIRST: u32 = 2;
+    const LEVELS: u32 = 9;
+
+    fn device() -> Option<ID3D12Device> {
+        let (adapter, name, _) = victory_shader::emit::host::hardware_adapter()?;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain hardware device creation.
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+        eprintln!("twin family copies on {name}");
+        device
+    }
+
+    fn texture(device: &ID3D12Device, side: u64, levels: u16, format: DXGI_FORMAT) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: side,
+            Height: side as u32,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out) }
+            .unwrap();
+        out.unwrap()
+    }
+
+    fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, bytes: u64) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain buffer creation.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out) }.unwrap();
+        out.unwrap()
+    }
+
+    fn index(resource: &ID3D12Resource, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+        }
+    }
+
+    fn footprint(resource: &ID3D12Resource, part: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format: DXGI_FORMAT) -> D3D12_TEXTURE_COPY_LOCATION {
+        let mut part = part;
+        part.Footprint.Format = format;
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as in `index`.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: part },
+        }
+    }
+
+    /// `count` levels from `first` of `of` as a buffer lays them out, and the
+    /// bytes in all.
+    fn parts(device: &ID3D12Device, of: &ID3D12Resource, first: u32, count: u32) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64) {
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+        let mut bytes = 0;
+        // SAFETY: plain query; `rows` holds `count` layouts.
+        unsafe {
+            let desc = of.GetDesc();
+            device.GetCopyableFootprints(&desc, first, count, 0, Some(rows.as_mut_ptr()), None, None, Some(&mut bytes));
+        }
+        (rows, bytes)
+    }
+
+    /// Records `record` on a list of its own and closes it: what Close says.
+    fn close(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> windows::core::Result<()> {
+        // SAFETY: a fresh allocator and list of our own.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            record(&list);
+            list.Close()
+        }
+    }
+
+    /// The bytes of each 4x4 block row of `part` in `bytes` (row padding left out).
+    fn block_rows(bytes: &[u8], part: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> Vec<Vec<u8>> {
+        let f = part.Footprint;
+        let row = (f.Width.div_ceil(4) * 16) as usize;
+        (0..f.Height.div_ceil(4) as usize)
+            .map(|r| {
+                let start = part.Offset as usize + r * f.RowPitch as usize;
+                bytes[start..start + row].to_vec()
+            })
+            .collect()
+    }
+
+    /// What D3D12 does with the title's copy as it is: refused across
+    /// families, allowed within one (the rule `twin_plan` follows).
+    #[test]
+    fn a_copy_between_bc_families_fails_close() {
+        let Some(device) = device() else { return };
+        let source = texture(&device, 1024, 11, SOURCE_FORMAT);
+        let copy = |twin: &ID3D12Resource| {
+            close(&device, |list| {
+                for level in 0..LEVELS {
+                    // SAFETY: live textures; whole subresources of the same size.
+                    unsafe { list.CopyTextureRegion(&index(twin, level), 0, 0, 0, &index(&source, level + FIRST), None) };
+                }
+            })
+        };
+        let across = copy(&texture(&device, 256, LEVELS as u16, TWIN_FORMAT));
+        let within = copy(&texture(&device, 256, LEVELS as u16, SOURCE_FORMAT));
+        eprintln!("BC3 -> BC7: {across:?}; BC3 -> BC3: {within:?}");
+        assert_eq!(across.map_err(|e| e.code().0 as u32), Err(0x8007_0057), "D3D12 refuses a copy between format families");
+        assert!(within.is_ok(), "a copy within one family closes");
+    }
+
+    /// Pairs D3D12 copies as they are, which `twin_plan` must leave so: a raw
+    /// 16-byte footprint into a BC twin (allowed: one texel per 4x4 block; a
+    /// retag to the twin's format would read 1 block where 16 are), and
+    /// depth with stencil (two planes) beside a colour format of its size.
+    #[test]
+    fn twin_plan_keeps_the_title_copy_where_d3d12_allows_it() {
+        let Some(device) = device() else { return };
+        let raw = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 1 << 16);
+        let mut part = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        part.Footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_TYPELESS, Width: 4, Height: 4, Depth: 1, RowPitch: 256 };
+        for twin in [DXGI_FORMAT_BC3_UNORM, TWIN_FORMAT] {
+            let from = footprint(&raw, part, DXGI_FORMAT_R32G32B32A32_TYPELESS);
+            assert!(matches!(twin_plan(&device, twin, &from, None), TwinPlan::Direct), "raw footprint into {twin:?}");
+        }
+        let colour = texture(&device, 64, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+        // SAFETY: a live texture.
+        let mut planar = unsafe { colour.GetDesc() };
+        for (a, b) in [(DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM), (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT)] {
+            planar.Format = a;
+            assert!(matches!(twin_plan(&device, b, &index(&colour, 0), Some(&planar)), TwinPlan::Direct), "{a:?} into {b:?}");
+        }
+        // And the pair of #452 is not.
+        let bc3 = texture(&device, 64, 1, SOURCE_FORMAT);
+        // SAFETY: a live texture.
+        let desc = unsafe { bc3.GetDesc() };
+        assert!(matches!(twin_plan(&device, TWIN_FORMAT, &index(&bc3, 0), Some(&desc)), TwinPlan::Through { .. }));
+    }
+
+    /// The twin copies as `copy_texture_region` records them: every level
+    /// (down to 1x1), a box placed elsewhere in a level, and one from the
+    /// title's buffer. The list closes, runs, and each twin holds the
+    /// source's blocks bit for bit.
+    #[test]
+    fn twin_copies_across_bc_families_close_and_land_bit_for_bit() {
+        let Some(device) = device() else { return };
+        let source = texture(&device, 1024, 11, SOURCE_FORMAT);
+        // SAFETY: a live texture.
+        let source_desc = unsafe { source.GetDesc() };
+        let twin = texture(&device, 256, LEVELS as u16, TWIN_FORMAT);
+        let boxed = texture(&device, 256, 1, TWIN_FORMAT);
+        let retagged = texture(&device, 256, 1, TWIN_FORMAT);
+        // Its small levels again, each with a box the size of the level (2 of 2x2, 1 of 1x1).
+        let small = texture(&device, 256, LEVELS as u16, TWIN_FORMAT);
+
+        // The source's levels 2.. as the upload buffer lays them out (the
+        // twin's levels have the same blocks: 16 bytes each in both formats).
+        let (rows, bytes) = parts(&device, &source, FIRST, LEVELS);
+        let (twin_rows, twin_bytes) = parts(&device, &twin, 0, LEVELS);
+        assert_eq!(twin_bytes, bytes);
+        let mut pattern = vec![0u8; bytes as usize];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut pattern {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes);
+        let (one, one_bytes) = parts(&device, &boxed, 0, 1);
+        // (Footprints in a buffer start at multiples of 512 bytes.)
+        let (boxed_at, retagged_at) = (bytes.next_multiple_of(512), bytes.next_multiple_of(512) + one_bytes.next_multiple_of(512));
+        let small_at = (retagged_at + one_bytes).next_multiple_of(512);
+        let (small_rows, small_bytes) = parts(&device, &small, LEVELS - 2, 2);
+        let back_bytes = small_at + small_bytes;
+        let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, back_bytes);
+        let back_boxed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: boxed_at, ..one[0] };
+        let back_retagged = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: retagged_at, ..one[0] };
+        // SAFETY: a CPU-visible buffer of our own, `bytes` long.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), at.cast::<u8>(), pattern.len());
+            upload.Unmap(0, None);
+        }
+        let barrier = |r: &ID3D12Resource, before, after| crate::host::transition(r, before, after);
+        let mut kept = Vec::new();
+        let mut plans = Vec::new();
+        // SAFETY: live resources of our own; the list runs before any is dropped.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            for (level, from) in rows.iter().enumerate() {
+                list.CopyTextureRegion(&index(&source, level as u32 + FIRST), 0, 0, 0, &footprint(&upload, *from, SOURCE_FORMAT), None);
+            }
+            list.ResourceBarrier(&[barrier(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let mut record = |to: D3D12_TEXTURE_COPY_LOCATION, at: [u32; 3], from: D3D12_TEXTURE_COPY_LOCATION, desc, region: Option<&D3D12_BOX>| {
+                let plan = twin_plan(&device, TWIN_FORMAT, &from, desc);
+                let middle = match plan {
+                    TwinPlan::Through { bytes, .. } => Some(buffer(&device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, bytes)),
+                    _ => None,
+                };
+                plans.push(match plan {
+                    TwinPlan::Direct => "direct",
+                    TwinPlan::Retag(_) => "retag",
+                    TwinPlan::Through { .. } => "through",
+                    TwinPlan::Left => "left",
+                });
+                twin_record(&list, &mut |b| list.ResourceBarrier(b), &to, at, &from, region.map(std::ptr::from_ref), plan, middle.as_ref());
+                kept.extend(middle);
+            };
+            // Every level of the twin from the source's levels 2.. (whole).
+            for level in 0..LEVELS {
+                record(index(&twin, level), [0, 0, 0], index(&source, level + FIRST), Some(&source_desc), None);
+            }
+            // A 32x32 box of the source's level 4 (64x64) at 128,64 of a level of 256x256.
+            let region = D3D12_BOX { left: 16, top: 16, front: 0, right: 48, bottom: 48, back: 1 };
+            record(index(&boxed, 0), [128, 64, 0], index(&source, 4), Some(&source_desc), Some(&region));
+            // From the title's buffer (its footprint in the source's format).
+            record(index(&retagged, 0), [0, 0, 0], footprint(&upload, rows[0], SOURCE_FORMAT), None, None);
+            // The 2x2 and 1x1 levels with boxes of their size (texture to texture, a box need not cover whole blocks there).
+            for (level, side) in [(LEVELS - 2, 2), (LEVELS - 1, 1)] {
+                let region = D3D12_BOX { left: 0, top: 0, front: 0, right: side, bottom: side, back: 1 };
+                record(index(&small, level), [0, 0, 0], index(&source, level + FIRST), Some(&source_desc), Some(&region));
+            }
+            for t in [&twin, &boxed, &retagged, &small] {
+                list.ResourceBarrier(&[barrier(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            for (level, to) in twin_rows.iter().enumerate() {
+                list.CopyTextureRegion(&footprint(&back, *to, TWIN_FORMAT), 0, 0, 0, &index(&twin, level as u32), None);
+            }
+            list.CopyTextureRegion(&footprint(&back, back_boxed, TWIN_FORMAT), 0, 0, 0, &index(&boxed, 0), None);
+            list.CopyTextureRegion(&footprint(&back, back_retagged, TWIN_FORMAT), 0, 0, 0, &index(&retagged, 0), None);
+            let small_back: Vec<_> = small_rows.iter().map(|p| D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: p.Offset + small_at, ..*p }).collect();
+            for (i, part) in small_back.iter().enumerate() {
+                list.CopyTextureRegion(&footprint(&back, *part, TWIN_FORMAT), 0, 0, 0, &index(&small, LEVELS - 2 + i as u32), None);
+            }
+            eprintln!("plans: {plans:?}");
+            list.Close().expect("the twin copies close");
+            assert_eq!(plans[LEVELS as usize + 1], "retag");
+            assert!(plans.iter().enumerate().all(|(i, p)| i == LEVELS as usize + 1 || *p == "through"), "{plans:?}");
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0, "the card did not finish");
+            let _ = CloseHandle(event);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let read = std::slice::from_raw_parts(at.cast::<u8>(), back_bytes as usize).to_vec();
+            back.Unmap(0, None);
+            // Each level of the twin: the source's level 2 + its index.
+            for (level, (twin_part, part)) in twin_rows.iter().zip(&rows).enumerate() {
+                assert!(block_rows(&read, twin_part) == block_rows(&pattern, part), "twin level {level} differs");
+            }
+            // The box: the source's level 4 blocks 4..12 by 4..12 at blocks 32.. by 16.. of the level; zeros elsewhere.
+            let (src_rows, got) = (block_rows(&pattern, &rows[2]), block_rows(&read, &back_boxed));
+            for (r, line) in got.iter().enumerate() {
+                for (b, block) in line.chunks(16).enumerate() {
+                    let want: &[u8] = if (16..24).contains(&r) && (32..40).contains(&b) {
+                        &src_rows[r - 16 + 4][(b - 32 + 4) * 16..][..16]
+                    } else {
+                        &[0; 16]
+                    };
+                    assert!(block == want, "boxed block {b},{r} differs");
+                }
+            }
+            // From the title's buffer: the source's level 2.
+            assert!(block_rows(&read, &back_retagged) == block_rows(&pattern, &rows[0]), "the retagged copy differs");
+            // The small levels with boxes: the source's 2x2 and 1x1 blocks.
+            for (i, part) in small_back.iter().enumerate() {
+                let want = &rows[LEVELS as usize - 2 + i];
+                assert!(block_rows(&read, part) == block_rows(&pattern, want), "small level {i} differs");
+            }
+        }
+        drop(kept);
+        eprintln!("the BC7 twins hold the BC3 blocks bit for bit (every level, a box, a buffer source)");
     }
 }

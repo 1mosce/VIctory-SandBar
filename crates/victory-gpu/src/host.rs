@@ -13110,6 +13110,16 @@ impl HostList {
         }
     }
 
+    /// A device-local buffer of at least `size` bytes in the common state, for
+    /// copies this list records through it; it goes back to the pool once the
+    /// list has run (`uav_pool`), so the recording must leave it common.
+    pub(crate) fn copy_scratch(&self, size: u64) -> Option<ID3D12Resource> {
+        let bucket = uav_pool::uav_bucket_size(size);
+        let buffer = uav_pool::take_uav(host()?, bucket)?;
+        self.deferred().retired_uavs.push((buffer.clone(), bucket));
+        Some(buffer)
+    }
+
     /// A device-local unordered-access buffer of at least `size` bytes for
     /// clamped indirect arguments, reused across executions and resets of the
     /// list. Smaller buffers replaced mid-list stay alive until
