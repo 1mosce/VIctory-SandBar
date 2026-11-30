@@ -12465,11 +12465,11 @@ impl HostList {
             && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
         {
             let freed = free_all_spares();
-            for (upload, _) in uploads {
-                upload.staging().unrecord_detile(submission);
+            for (upload, _) in &plan.uploads {
+                upload.staging().unrecord_detile(plan.submission);
             }
-            for staging in &detiles {
-                staging.unrecord_detile(submission);
+            for staging in &plan.detiles {
+                staging.unrecord_detile(plan.submission);
             }
             // SAFETY: plain object creation.
             let again: windows::core::Result<ID3D12CommandAllocator> = host()
