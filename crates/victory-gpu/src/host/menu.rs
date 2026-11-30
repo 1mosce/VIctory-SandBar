@@ -150,6 +150,11 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
+/// The top row: a whole set of the rows below it at once (`PRESETS`).
+const PRESET: &str = "VICTORY_MENU_PRESET";
+/// Ray tracing in one row: off, the game's own in shaders (`VICTORY_BVH_BUILDER`), or the
+/// card's ray tracing cores (`VICTORY_HW_RT`); apps\victory\src\play.rs sets the two.
+const RT: &str = "VICTORY_MENU_RT";
 /// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
 /// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
 /// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
@@ -229,13 +234,51 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
     "APPLIES LIVE AND SAVES WITHOUT RESTARTING.",
 ];
 
+/// The rows a preset sets. Water light and the two passes left out stay as the defaults
+/// have them in every preset: turned on they show dark blocks underwater (#739) and smears.
+const PRESET_ROWS: &[&str] = &[
+    "VICTORY_MENU_CONSOLE",
+    X_RES,
+    S_RES,
+    DLSS,
+    RT,
+    "VICTORY_AMBIENT",
+    "VICTORY_AMBIENT_SPECULAR",
+    "VICTORY_AMBIENT_AIR",
+    "VICTORY_PAINTED_EVERY",
+];
+
+/// From the most frames to the best picture. ULTRA PERFORMANCE also keeps memory low and
+/// turns off the gray shadow lift (apps\victory\src\play.rs, `ULTRA_OFF`).
+#[rustfmt::skip]
+const PRESETS: &[(&str, &[(&str, &str)])] = &[
+    ("ultra", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "360"), (X_RES, "1080to1440"), (DLSS, "ultraperformance"), (RT, "off"),
+        ("VICTORY_AMBIENT", ""), ("VICTORY_AMBIENT_SPECULAR", ""), ("VICTORY_AMBIENT_AIR", ""), ("VICTORY_PAINTED_EVERY", "")]),
+    ("low", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "540"), (X_RES, "1080to1440"), (DLSS, "performance"), (RT, "off"),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+    ("medium", &[("VICTORY_MENU_CONSOLE", "series-s"), (S_RES, "720"), (X_RES, "1080to1440"), (DLSS, "quality"), (RT, "off"),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+    ("high", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "1080to1440"), (S_RES, "720"), (DLSS, "quality"), (RT, "off"),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+    ("veryhigh", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "1440"), (S_RES, "720"), (DLSS, "dlaa"), (RT, "software"),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "")]),
+    ("max", &[("VICTORY_MENU_CONSOLE", "series-x"), (X_RES, "4k"), (S_RES, "720"), (DLSS, "dlaa"), (RT, "hardware"),
+        ("VICTORY_AMBIENT", "0.8"), ("VICTORY_AMBIENT_SPECULAR", "1"), ("VICTORY_AMBIENT_AIR", "1"), ("VICTORY_PAINTED_EVERY", "4")]),
+];
+
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    // At the very top: a preset sets the rows it names (`PRESETS`); a row changed by hand
+    // after that makes it CUSTOM.
+    Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
+    // The size the game draws at: the Series X sizes, or in their place the Series S ones.
+    Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
+    Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    // The launcher's own choices. ULTRA PERFORMANCE first: on, it overrides the rows below.
-    Item { var: "VICTORY_MENU_ULTRA", label: "ULTRA PERFORMANCE (LOWEST)", values: &[("0", "OFF"), ("1", "ON")], live: false },
+    // The launcher's own choices.
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
@@ -259,10 +302,6 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     // The PC's cards (`adapters`): the list here is only a stand-in.
     Item { var: ADAPTER, label: "GPU", values: &[("", "AUTO")], live: false },
-    Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
-    Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
-    // In place of SERIES X PICTURE when CONSOLE is Series S.
-    Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -273,9 +312,8 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PROBE_NEUTRAL", label: "NEUTRAL PROBE LIGHT", values: &[("0.3", "ON"), ("0", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1", "1"), ("1.5", "1.5"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING", values: UNSET_ON, live: false },
-    // Being measured: off by default (crate::hwrt).
-    Item { var: "VICTORY_HW_RT", label: "HARDWARE RAY TRACING", values: UNSET_ON, live: false },
+    // Off by default; HARDWARE is being measured (crate::hwrt).
+    Item { var: RT, label: "RAY TRACING", values: &[("off", "OFF"), ("software", "SOFTWARE"), ("hardware", "HARDWARE")], live: false },
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
     // "1" (ON) runs them for testing.
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
@@ -306,10 +344,10 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
-        "VICTORY_MENU_ULTRA" => [
-            "ON: THE LOWEST OF EVERYTHING FOR THE MOST FPS ON WEAK PCS:",
-            "SERIES S AT 640X360 (DLSS ULTRA PERF.), NO RAY TRACING,",
-            "NO EXTRA LIGHT PASSES. LOOKS MUCH WORSE. RESTART NEEDED.",
+        PRESET => [
+            "SETS RESOLUTION, CONSOLE, DLSS, RAY TRACING AND LIGHT AT",
+            "ONCE: ULTRA PERFORMANCE (MOST FPS) UP TO MAX (BEST LOOK).",
+            "CHANGE A ROW AFTER: CUSTOM. RESTART NEEDED.",
         ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
@@ -397,9 +435,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "SMALLER CARDS.",
         ],
         X_RES => [
-            "THE SIZE THE GAME DRAWS AT AS A SERIES X. SMALLER IS",
-            "FASTER. 1080P TO 1440P: DRAWN AT 1080P, SHOWN AT 1440P.",
-            "",
+            "THE SIZE THE GAME DRAWS AT (SERIES X SIZES, SERIES S HAS",
+            "ITS OWN). SMALLER IS FASTER. 1080 TO 1440: DRAWN AT",
+            "1920X1080, SHOWN AT 2560X1440.",
         ],
         S_RES => ABOUT_S_RES,
         "VICTORY_DLSS_PRESET" => [
@@ -427,15 +465,10 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "FOG FROM GLOWING TOO BRIGHT. NONE: AS THE GAME MAKES IT.",
             "",
         ],
-        "VICTORY_BVH_BUILDER" => [
-            "THE RAY TRACING OF THE GAME: LIGHT, SHADOWS, REFLECTIONS.",
-            "LOOKS BEST, BUT SLOWER, AND IT NEEDS MORE CARD MEMORY.",
-            "OFF: LIGHT ESTIMATE STANDS IN.",
-        ],
-        "VICTORY_HW_RT" => [
-            "THE RAYS OF THE GAME ON THE RAY TRACING CORES OF THE CARD.",
-            "A TRIAL: IN PLACE OF RAY TRACING ABOVE, NOT WITH IT.",
-            "THE RAY TRACING SHADERS ARE TRANSLATED AGAIN.",
+        RT => [
+            "THE GAME LIGHT, SHADOWS AND REFLECTIONS. SOFTWARE: IN",
+            "SHADERS. HARDWARE: ON THE RAY TRACING CORES OF THE CARD",
+            "(A TRIAL). BOTH SLOWER. OFF: LIGHT ESTIMATE STANDS IN.",
         ],
         "VICTORY_WATER_LIGHT" => [
             "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",
@@ -1293,6 +1326,25 @@ impl Menu {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
         }
         self.match_series_s(item.var);
+        if item.var == PRESET {
+            self.apply_preset();
+        } else if PRESET_ROWS.contains(&item.var)
+            && let Some(p) = ITEMS.iter().position(|i| i.var == PRESET)
+        {
+            "custom".clone_into(&mut self.values[p]);
+        }
+    }
+
+    /// The preset picked sets its rows (`PRESETS`); CUSTOM leaves them as they are.
+    fn apply_preset(&mut self) {
+        let Some(rows) = PRESETS.iter().find(|(name, _)| *name == self.value(PRESET)).map(|(_, rows)| *rows) else {
+            return;
+        };
+        for (var, value) in rows {
+            if let Some(i) = ITEMS.iter().position(|i| i.var == *var) {
+                (*value).clone_into(&mut self.values[i]);
+            }
+        }
     }
 
     /// On Series S the scene's size and DLSS's mode are one choice: a change of either
@@ -2680,18 +2732,17 @@ mod tests {
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
-        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
         // (from the console's row: the list scrolls)
         menu.at = console;
-        assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
-        // down from the console: the Series X line, never the hidden one
-        assert_eq!(menu.step(1), x);
+        assert!(menu.rows().contains(&x) && !menu.rows().contains(&s));
+        // up from the console: the Series X line, never the hidden one
+        assert_eq!(menu.step(-1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
-        assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
-        assert_eq!(menu.step(1), s);
-        assert_eq!(menu.step(-1), console - 1);
+        assert!(menu.rows().contains(&s) && !menu.rows().contains(&x));
+        assert_eq!(menu.step(-1), s);
+        assert_eq!(menu.step(1), console + 1);
         // the size and DLSS's mode follow each other on Series S
         "quality".clone_into(&mut menu.values[dlss]);
         "720".clone_into(&mut menu.values[s]);
@@ -2787,6 +2838,32 @@ mod tests {
         // back in front: a key pressed now is not bound
         assert_eq!(b.heard_from(true, || panic!("keys asked for after the wait ended")), binds::Heard::Nothing);
         assert_eq!(b.value("Y"), "F");
+    }
+
+    #[test]
+    fn a_preset_sets_its_rows_and_a_row_changed_after_makes_it_custom() {
+        let mut menu = blank_menu();
+        let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+        let (preset, console, x, s, dlss, rt) = (at(PRESET), at(CONSOLE), at(X_RES), at(S_RES), at(DLSS), at(RT));
+        // At the very top, then the resolution, then the console.
+        assert_eq!((preset, x, s, console), (0, 1, 2, 3));
+        "custom".clone_into(&mut menu.values[preset]);
+        menu.change(preset, 1);
+        assert_eq!(menu.values[preset], "ultra");
+        assert_eq!((menu.values[console].as_str(), menu.values[s].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-s", "360", "ultraperformance", "off"));
+        menu.change(preset, -2);
+        assert_eq!(menu.values[preset], "max");
+        assert_eq!((menu.values[console].as_str(), menu.values[x].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-x", "4k", "dlaa", "hardware"));
+        // every preset names only rows of the menu, and each of its values is listed there
+        for (name, rows) in PRESETS {
+            assert!(ITEMS[preset].values.iter().any(|(v, _)| v == name), "{name}");
+            for (var, value) in *rows {
+                assert!(PRESET_ROWS.contains(var), "{name} {var}");
+                assert!(ITEMS[at(var)].values.iter().any(|(v, _)| v == value), "{name} {var}={value}");
+            }
+        }
+        menu.change(rt, -1);
+        assert_eq!((menu.values[rt].as_str(), menu.values[preset].as_str()), ("software", "custom"));
     }
 
     #[test]
@@ -3024,16 +3101,17 @@ mod tests {
         let mut menu = blank_menu();
         let pos_row3 = cell_center(1920, 1080, 3 + 3, 10);
         // First movement onto row 3 selects it.
+        let shown = menu.rows();
         menu.handle_hover(Some(pos_row3));
-        assert_eq!(menu.at, 3);
+        assert_eq!(menu.at, shown[3]);
         assert!(menu.changed);
 
         // Stationary cursor must NOT override keyboard Up/Down.
         menu.changed = false;
         menu.at = menu.step(1);
-        assert_eq!(menu.at, 4);
+        assert_eq!(menu.at, shown[4]);
         menu.handle_hover(Some(pos_row3));
-        assert_eq!(menu.at, 4);
+        assert_eq!(menu.at, shown[4]);
         assert!(!menu.changed);
 
         // Moving within the same row preserves CONFIRM_PRELOAD; moving to another row clears it.
@@ -3060,13 +3138,15 @@ mod tests {
             let mut menu = blank_menu();
             // `DLSS` values are ["quality", "balanced", "performance", "dlaa", "off"].
             let dlss_idx = ITEMS.iter().position(|i| i.var == DLSS).unwrap();
-            let pos_lt = cell_center(1920, 1080, 3 + dlss_idx, 30);
+            // (its line: hidden rows above it are not drawn)
+            let dlss_line = menu.rows().iter().position(|&r| r == dlss_idx).unwrap();
+            let pos_lt = cell_center(1920, 1080, 3 + dlss_line, 30);
             let hit_lt = menu.hit_test(pos_lt);
             menu.handle_left_click(hit_lt);
             assert_eq!(menu.at, dlss_idx);
             assert_eq!(menu.values[dlss_idx], "off");
 
-            let pos_gt = cell_center(1920, 1080, 3 + dlss_idx, 35);
+            let pos_gt = cell_center(1920, 1080, 3 + dlss_line, 35);
             let hit_gt = menu.hit_test(pos_gt);
             menu.handle_left_click(hit_gt);
             assert_eq!(menu.values[dlss_idx], "quality");
@@ -3219,7 +3299,7 @@ mod tests {
         let mut menu = blank_menu();
         menu.note = CONFIRM_PRELOAD.to_owned();
         menu.scroll(-2);
-        assert_eq!(menu.at, 2);
+        assert_eq!(menu.at, menu.rows()[2]);
         assert!(menu.note.is_empty());
         assert!(menu.changed);
         menu.scroll(1);

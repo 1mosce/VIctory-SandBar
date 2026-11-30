@@ -584,6 +584,14 @@ fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
 /// F1's ULTRA PERFORMANCE row: on, a start takes the cheapest picture and passes
 /// whatever the other rows say, so that weak PCs can play at all (it looks a lot worse).
 const ULTRA: &str = "VICTORY_MENU_ULTRA";
+/// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
+/// also overrides here. Not saved, an older file's `VICTORY_MENU_ULTRA=1` is that preset.
+const PRESET: &str = "VICTORY_MENU_PRESET";
+const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhigh", "max"];
+/// F1's RAY TRACING row: `off`, `software` (`VICTORY_BVH_BUILDER=1`) or `hardware`
+/// (`VICTORY_HW_RT=1`; the two never run together, crate `victory-gpu`, hwrt.rs). Not saved,
+/// those two lines of an older file stand.
+const RT: &str = "VICTORY_MENU_RT";
 /// What ULTRA PERFORMANCE turns off: ray tracing (both kinds), the water light, the light,
 /// reflection and fog estimates, repainted textures, the gray shadow lift.
 const ULTRA_OFF: &[&str] = &[
@@ -619,7 +627,8 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     // F1's ULTRA PERFORMANCE: the cheapest of everything, whatever the other rows say.
-    let ultra = saved(ULTRA) == Some("1");
+    let preset = saved(PRESET).filter(|p| PRESETS.contains(p));
+    let ultra = preset.map_or(saved(ULTRA) == Some("1"), |p| p == "ultra");
     let series_s = ultra || saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
@@ -731,6 +740,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
+    // One row for both kinds of ray tracing; `--set` below still sets either.
+    if let Some(rt) = saved(RT).filter(|r| ["off", "software", "hardware"].contains(r)) {
+        s.remove("VICTORY_BVH_BUILDER");
+        s.remove("VICTORY_HW_RT");
+        match rt {
+            "software" => drop(s.insert("VICTORY_BVH_BUILDER".to_owned(), "1".to_owned())),
+            "hardware" => drop(s.insert("VICTORY_HW_RT".to_owned(), "1".to_owned())),
+            _ => {}
+        }
+    }
     for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
         if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
@@ -751,6 +770,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set(ULTRA, if ultra { "1" } else { "0" });
+    set(PRESET, if ultra { "ultra" } else { preset.unwrap_or("custom") });
+    let rt = if s.get("VICTORY_HW_RT").is_some_and(|v| v == "1") {
+        "hardware"
+    } else if s.get("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+        "software"
+    } else {
+        "off"
+    };
+    s.insert(RT.to_owned(), rt.to_owned());
+    let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
     set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
@@ -2042,6 +2071,31 @@ VICTORY_MENU_ULTRA=1
 "), None);
         assert!(!series_s && !s.contains_key("VICTORY_VRAM_BUDGET_MB"));
         assert_eq!(s.get("VICTORY_MENU_ULTRA").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn presets_and_the_one_ray_tracing_row() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
+        // The preset row: ultra is ULTRA PERFORMANCE; a saved preset wins over an older ULTRA line.
+        let s = run("VICTORY_MENU_PRESET=ultra\r\n");
+        assert_eq!(get(&s, "VICTORY_VRAM_BUDGET_MB").as_deref(), Some("6144"));
+        assert_eq!(get(&s, "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
+        let s = run("VICTORY_MENU_ULTRA=1\r\nVICTORY_MENU_PRESET=max\r\n");
+        assert_eq!((get(&s, "VICTORY_VRAM_BUDGET_MB"), get(&s, "VICTORY_MENU_PRESET").as_deref()), (None, Some("max")));
+        assert_eq!(get(&run("VICTORY_MENU_ULTRA=1\r\n"), "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_PRESET").as_deref(), Some("custom"));
+        // RAY TRACING: one of the two switches, never both, over the older lines.
+        let s = run("VICTORY_HW_RT=1\r\nVICTORY_MENU_RT=software\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER").as_deref(), get(&s, "VICTORY_HW_RT")), (Some("1"), None));
+        let s = run("VICTORY_BVH_BUILDER=1\r\nVICTORY_MENU_RT=hardware\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER"), get(&s, "VICTORY_HW_RT").as_deref()), (None, Some("1")));
+        let s = run("VICTORY_BVH_BUILDER=1\r\nVICTORY_MENU_RT=off\r\n");
+        assert_eq!((get(&s, "VICTORY_BVH_BUILDER"), get(&s, "VICTORY_HW_RT")), (None, None));
+        // Not saved: an older file's line stands, and the row shows it.
+        assert_eq!(get(&run("VICTORY_HW_RT=1\r\n"), "VICTORY_MENU_RT").as_deref(), Some("hardware"));
+        assert_eq!(get(&run("VICTORY_BVH_BUILDER=1\r\n"), "VICTORY_MENU_RT").as_deref(), Some("software"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_RT").as_deref(), Some("off"));
     }
 
     #[test]
