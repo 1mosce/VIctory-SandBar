@@ -7623,6 +7623,7 @@ mod membench;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
+mod pace;
 mod panel;
 mod overlay;
 mod specs;
@@ -16439,6 +16440,78 @@ struct Presenter {
     /// What each present shows, shrunk and judged ([`flicker`]).
     #[cfg(feature = "diagnostics")]
     flicker: Option<flicker::Detector>,
+    /// Presents shown at an even pace ([`pace`]).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Shows the back buffer, which holds title frame `frame` (its copy was
+    /// sent in the frame's place among the submissions), and counts the
+    /// frame. `presenting`: what frame generation began for it
+    /// (`crate::streamline::present_begins`); none for a present that was
+    /// held back ([`pace`]). `own`: the main queue and the stand-in the
+    /// frame was drawn into, for a swap chain on a queue of its own.
+    fn show(
+        &mut self,
+        frame: u64,
+        presenting: Option<crate::streamline::Presenting>,
+        own: Option<(&ID3D12CommandQueue, &ID3D12Resource)>,
+    ) {
+        let mut showing = crate::timeline::span("the host's Present call");
+        let called = crate::streamline::present_called(&presenting);
+        let issued = Instant::now();
+        let shown = match (self.own.as_mut(), own) {
+            (Some(theirs), Some((queue, back))) => {
+                theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
+                windows::core::HRESULT(0)
+            }
+            _ if present_aside::on() => {
+                present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
+                windows::core::HRESULT(0)
+            }
+            // SAFETY: our own live swap chain, under the presenter's lock.
+            _ => unsafe { self.swap_chain.Present(0, if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) },
+        };
+        let mut retry = None;
+        if shown.is_err() && self.presents_tearing {
+            // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+            // were not shown. The rest of the run presents at the next refresh.
+            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            self.presents_tearing = false;
+            // SAFETY: as above.
+            retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
+        } else if shown.is_err() && !self.present_refused {
+            self.present_refused = true;
+            tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+        }
+        crate::streamline::present_returned(called);
+        crate::streamline::present_ends(presenting);
+        crate::streamline::fsr::presented(&self.swap_chain, frame);
+        if let Some(smooth) = self.smooth.as_mut() {
+            // SAFETY: plain queries of our own live swap chain, under the presenter's lock.
+            let (count, display) = unsafe {
+                let count = self.swap_chain.GetLastPresentCount().ok();
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                let display = self.swap_chain.GetFrameStatistics(&mut stats).ok().map(|()| smooth::Shown {
+                    present: stats.PresentCount,
+                    present_refresh: stats.PresentRefreshCount,
+                    sync_refresh: stats.SyncRefreshCount,
+                    sync_qpc: stats.SyncQPCTime,
+                });
+                (count, display)
+            };
+            if let Some(line) = smooth.present(issued, frame, count, display, self.presents_tearing) {
+                tracing::info!("{line}");
+            }
+        }
+        self.pace.shown(Instant::now());
+        showing.next("the frame meter");
+        self.panel.frame(self.meter.line_due());
+        self.advisor.frame();
+        self.menu.frame();
+        self.meter.frame(self.hwnd, shown.0, retry);
+        showing.end();
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -17391,6 +17464,11 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The present held back for an even pace ([`pace`]) is shown first:
+        // this frame's copy goes into the back buffer after it.
+        if let Some(held) = p.pace.take(true) {
+            p.show(held, None, None);
+        }
         // The present handed to its own thread has returned before the swap chain is touched again.
         if present_aside::on() && present_aside::wait() {
             p.presents_tearing = false;
@@ -17767,7 +17845,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
+            let showing = crate::timeline::span("the host's Present");
             // Diagnostics: where this thread is inside the Present (frame
             // generation's pacing, the swap chain) is sampled too.
             #[cfg(all(windows, feature = "diagnostics"))]
@@ -17782,49 +17860,23 @@ impl Host {
                 },
                 video,
             );
-            let called = crate::streamline::present_called(&presenting);
-            let issued = Instant::now();
-            let shown = if let Some(own) = p.own.as_mut() {
-                own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
-                windows::core::HRESULT(0)
-            } else if present_aside::on() {
-                present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
-                windows::core::HRESULT(0)
-            } else {
-                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
-            };
-            let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
-                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-                // were not shown. The rest of the run presents at the next refresh.
-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
-                p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
-            } else if shown.is_err() && !p.present_refused {
-                p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            // Ready early, and nothing reads the frame's textures at the
+            // call (no frame generation, no swap chain of Streamline's or
+            // FidelityFX's, no presenting thread of `present_aside`): held
+            // back for an even pace ([`pace`]).
+            let now = Instant::now();
+            let due = p.pace.ready(now).filter(|_| {
+                pace::on()
+                    && presenting.is_none()
+                    && p.own.is_none()
+                    && !present_aside::on()
+                    && !crate::streamline::swap_chain_proxied()
+                    && !crate::streamline::fsr::live_swap_chain()
+            });
+            match due {
+                Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
+                _ => p.show(frame, presenting, Some((&self.queue, &back))),
             }
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
-            crate::streamline::fsr::presented(&p.swap_chain, frame);
-            if let Some(smooth) = p.smooth.as_mut() {
-                let count = p.swap_chain.GetLastPresentCount().ok();
-                let mut stats = DXGI_FRAME_STATISTICS::default();
-                let display = p.swap_chain.GetFrameStatistics(&mut stats).ok().map(|()| smooth::Shown {
-                    present: stats.PresentCount,
-                    present_refresh: stats.PresentRefreshCount,
-                    sync_refresh: stats.SyncRefreshCount,
-                    sync_qpc: stats.SyncQPCTime,
-                });
-                if let Some(line) = smooth.present(issued, frame, count, display, p.presents_tearing) {
-                    tracing::info!("{line}");
-                }
-            }
-            showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
-            p.advisor.frame();
-            p.menu.frame();
-            p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
@@ -17834,6 +17886,22 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The present held back for an even pace ([`pace`]) is shown if its
+    /// time has come; when it is due, if that is later. For the thread
+    /// that shows them.
+    fn show_held(&self) -> Option<Instant> {
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presentation.presenter.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if Instant::now() < due {
+            return Some(due);
+        }
+        if let Some(frame) = p.pace.take(false) {
+            p.show(frame, None, None);
+        }
+        None
     }
 
     /// Lets the swap chain and what presents with it go, once everything
@@ -18011,6 +18079,7 @@ impl Host {
                 }),
                 #[cfg(feature = "diagnostics")]
                 flicker: flicker::Detector::asked(),
+                pace: pace::Pace::default(),
             })
         }
     }
