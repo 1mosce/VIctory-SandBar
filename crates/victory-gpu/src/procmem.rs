@@ -21,7 +21,16 @@
 //!
 //! The line is `process memory:`. What the system counts as private and the
 //! census does not find at console addresses or in our counters is "unnamed"
-//! there; the process heaps' retained free blocks can be asked for with
+//! there. The write-combined private pages at host addresses are named apart:
+//! on NVIDIA (RTX 5080, 32 GB PC) the card's own memory the layer holds is
+//! there, mapped into the process by the driver and counted in its private
+//! bytes. In 160 memory maps of 16 runs (`copystat`'s, diagnostics builds)
+//! they were the card's use (DXGI's local `CurrentUsage`) plus 0.54 GB (the
+//! median; -0.45 to +0.88 GB while it moved), and "unnamed" grew with the
+//! card as the texture queue filled it (12.4 -> 15.2 GB in five minutes of
+//! walking), then stopped. [`card_mapped`] hands them on
+//! (`crate::resource::commit_cut_tick`).
+//! The process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
 //! locks: off by default). The walk runs on a thread of its own, so a slow
 //! one holds up no frame directly; but with the title's ~38,000 views and
@@ -61,6 +70,19 @@ pub fn section_made(bytes: u64) {
     SECTIONS[1].fetch_add(bytes, Relaxed);
 }
 
+/// The write-combined private bytes at host addresses the last walk found,
+/// plus one (0: no walk yet).
+static CARD_MAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The write-combined private bytes at host addresses the last walk found
+/// (every five seconds; `None` before the first, or with
+/// `VICTORY_PROCESS_MEMORY=0`): with a driver that maps the card's memory
+/// into the process, the card's memory this process holds, which its commit
+/// counts.
+pub(crate) fn card_mapped() -> Option<u64> {
+    CARD_MAPPED.load(Relaxed).checked_sub(1)
+}
+
 /// What a committed region of the address space is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -75,6 +97,8 @@ pub(crate) struct Region {
     pub(crate) base: usize,
     pub(crate) size: u64,
     pub(crate) kind: Kind,
+    /// Its pages are write-combined (`PAGE_WRITECOMBINE`).
+    pub(crate) wc: bool,
 }
 
 /// The committed bytes of the address space by owner.
@@ -83,6 +107,10 @@ pub(crate) struct Census {
     pub(crate) regions: u64,
     /// Private pages at console addresses, and at host addresses.
     pub(crate) private: [u64; 2],
+    /// Of the private pages at host addresses, the write-combined ones: the
+    /// card's memory the driver maps into the process (and our own upload
+    /// buffers, a few hundred MB).
+    pub(crate) write_combined: u64,
     /// Pages of sections (or files) at console addresses, and at host ones.
     pub(crate) mapped: [u64; 2],
     pub(crate) image: u64,
@@ -99,7 +127,12 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
         let title = r.kind != Kind::Image && in_title(r.base);
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
-            (Kind::Private, false) => c.private[1] += r.size,
+            (Kind::Private, false) => {
+                c.private[1] += r.size;
+                if r.wc {
+                    c.write_combined += r.size;
+                }
+            }
             (Kind::Mapped, true) => c.mapped[0] += r.size,
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
@@ -118,7 +151,7 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
 /// The committed regions of this process, by a walk over the address space.
 fn committed_regions() -> Vec<Region> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
     };
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -138,7 +171,8 @@ fn committed_regions() -> Vec<Region> {
                 _ => None,
             };
             if let Some(kind) = kind {
-                out.push(Region { base: info.BaseAddress as usize, size: info.RegionSize as u64, kind });
+                let wc = info.Protect & PAGE_WRITECOMBINE != 0;
+                out.push(Region { base: info.BaseAddress as usize, size: info.RegionSize as u64, kind, wc });
             }
         }
         match (info.BaseAddress as usize).checked_add(info.RegionSize) {
@@ -229,6 +263,8 @@ fn log() {
     let (working, private) = process_memory();
     let census = tally(committed_regions(), |at| at < HOST);
     let walked = started.elapsed();
+    let card = crate::host::host().and_then(|h| h.video_memory_groups()).map_or(0, |[own, _]| own[1]);
+    CARD_MAPPED.store(census.write_combined + 1, Relaxed);
     let mb = |b: u64| b >> 20;
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
@@ -242,7 +278,8 @@ fn log() {
     // Ours, in the process's own commit. The texture staging and the upload
     // buffers are the card driver's (system memory it shares with the card).
     let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
-    let found = census.private[0] + census.mapped[0] + ours;
+    // The card's memory the driver maps is named too (`card_mapped`).
+    let found = census.private[0] + census.mapped[0] + ours + census.write_combined;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
@@ -264,7 +301,8 @@ fn log() {
         n = N.fetch_add(1, Relaxed) + 1,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
-         reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
+         reserved), at host addresses {} MB private (the layer's heap, stacks, the driver; {} MB of it write-combined, the \
+         card's memory the driver maps into the process: the card's own in use {} MB) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
@@ -280,6 +318,8 @@ fn log() {
         sections[0],
         mb(sections[1]),
         mb(census.private[1]),
+        mb(census.write_combined),
+        mb(card),
         mb(mapped_other),
         mb(library),
         mb(census.image),
@@ -309,7 +349,7 @@ mod tests {
     use super::*;
 
     fn region(base: usize, size: u64, kind: Kind) -> Region {
-        Region { base, size, kind }
+        Region { base, size, kind, wc: false }
     }
 
     #[test]
@@ -330,6 +370,26 @@ mod tests {
         assert_eq!(c.mapped, [20, 40]);
         assert_eq!(c.image, 110, "an image is an image wherever it lies");
         assert_eq!(c.regions, 6);
+    }
+
+    /// Write-combined private pages at host addresses (the card's memory the
+    /// driver maps into the process) are counted apart, inside the private
+    /// bytes; not at console addresses, not mapped sections.
+    #[test]
+    fn write_combined_private_pages_at_host_addresses_are_counted_apart() {
+        let wc = |base: usize, size: u64, kind: Kind| Region { base, size, kind, wc: true };
+        let c = tally(
+            [
+                wc(0x1000, 10, Kind::Private),
+                wc(0x10000, 30, Kind::Private),
+                region(0x20000, 40, Kind::Private),
+                wc(0x30000, 50, Kind::Mapped),
+            ],
+            |at| at < 0x9000,
+        );
+        assert_eq!(c.private, [10, 70]);
+        assert_eq!(c.write_combined, 30);
+        assert_eq!(c.mapped, [0, 50]);
     }
 
     #[test]
