@@ -1196,10 +1196,16 @@ pub(crate) fn save(now: bool) {
         save_every(SAVED.load(Ordering::Relaxed).max(BLOB.load(Ordering::Relaxed)))
     };
     let quiet = save_quiet_ms();
-    if !now && (last.is_some_and(|t| t.elapsed() < every)
-        || quiet > 0 && crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet)
-    {
-        return;
+    if !now {
+        let quiet_left = (LOADED_AT.load(Ordering::Relaxed) + quiet).saturating_sub(crate::host::now_ms());
+        let held = held_back(last.map(|t| t.elapsed()), every, (quiet > 0).then_some(std::time::Duration::from_millis(quiet_left)));
+        if !held.is_zero() {
+            // Pipelines wait to be saved: once the interval is over.
+            if library().is_some_and(|library| library.added.load(Ordering::Relaxed) > 0) {
+                follow_up(held);
+            }
+            return;
+        }
     }
     *last = Some(std::time::Instant::now());
     let library = library();
@@ -1209,6 +1215,10 @@ pub(crate) fn save(now: bool) {
     let saved = library.map_or(Ok(0), |library| save_library(library, now));
     if let Some(library) = library {
         store_waiting(library);
+        // Made while it wrote (stored after it): one interval from now.
+        if !now && library.added.load(Ordering::Relaxed) > 0 {
+            follow_up(every);
+        }
     }
     let bytes = match saved {
         Ok(bytes) => bytes,
@@ -1242,6 +1252,92 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+}
+
+/// How long [`save`] holds a save back: what is left of the interval since the
+/// last one (`since`, `None`: none yet) or of the quiet time after the
+/// library's load (`quiet_left`, `None`: no quiet time), the longer.
+fn held_back(since: Option<std::time::Duration>, every: std::time::Duration, quiet_left: Option<std::time::Duration>) -> std::time::Duration {
+    let interval = since.map_or(std::time::Duration::ZERO, |since| every.saturating_sub(since));
+    interval.max(quiet_left.unwrap_or_default())
+}
+
+/// `VICTORY_LIBRARY_SAVE_FOLLOW=0`: no follow-up saves ([`follow_up`]), as
+/// before. On by default.
+fn follow_up_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_FOLLOW").is_none_or(|v| v != "0"))
+}
+
+/// When the follow-up save is due ([`follow_up`]), and its thread's wake-up.
+static FOLLOW_UP: (Mutex<Option<std::time::Instant>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// When a follow-up save asked for at `at` is due, given the one already due
+/// (`due`): the earlier. (When the earlier finds its save held back again, it
+/// asks for the next.)
+fn follow_up_at(due: Option<std::time::Instant>, at: std::time::Instant) -> std::time::Instant {
+    due.map_or(at, |due| due.min(at))
+}
+
+/// A save that its interval held back while pipelines wait to be saved is
+/// made once the interval is over (`after`), on a thread of its own: not left
+/// for the next pipeline. The workers save when their queue runs dry, at most
+/// once an interval (20 s; about 100 s for a library of 1.3 GB, 6 min at 4.78
+/// GB), so the pipelines of a burst inside the interval (a cutscene, a new
+/// street) waited for the end of the next burst, maybe minutes later. A run
+/// that ended without its save at exit (a crash, a device lost, the process
+/// ended) lost them, and the next made them again at their first draws: the
+/// same holds at the same cutscene. Not while pipelines are being made or a
+/// load is in the driver: the save when the workers run dry follows then, or
+/// it is tried again a second later.
+fn follow_up(after: std::time::Duration) {
+    if !follow_up_on() {
+        return;
+    }
+    let (due, wake) = &FOLLOW_UP;
+    {
+        let mut due = due.lock().unwrap_or_else(|e| e.into_inner());
+        *due = Some(follow_up_at(*due, std::time::Instant::now() + after));
+    }
+    wake.notify_all();
+    static SAVER: std::sync::Once = std::sync::Once::new();
+    SAVER.call_once(|| {
+        let spawned = std::thread::Builder::new().name("victory-pipelines-save-due".into()).spawn(|| {
+            let (due, wake) = &FOLLOW_UP;
+            loop {
+                {
+                    let mut due = due.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let at = *due;
+                        match at {
+                            None => due = wake.wait(due).unwrap_or_else(|e| e.into_inner()),
+                            Some(at) => {
+                                let now = std::time::Instant::now();
+                                if at <= now {
+                                    *due = None;
+                                    break;
+                                }
+                                due = wake.wait_timeout(due, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                            }
+                        }
+                    }
+                }
+                if super::make::waiting() > 0 {
+                    // (The save when they run dry.)
+                    continue;
+                }
+                if loads_running() {
+                    follow_up(std::time::Duration::from_secs(1));
+                    continue;
+                }
+                tracing::info!("host pipeline library: the save its interval held back (VICTORY_LIBRARY_SAVE_FOLLOW=0: not)");
+                save(false);
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "no follow-up pipeline library saves");
+        }
+    });
 }
 
 fn save_library(library: &Library, now: bool) -> std::io::Result<usize> {
@@ -2227,6 +2323,28 @@ mod tests {
         assert!(!compacted.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&library_path).unwrap(), b"original-library");
         assert!(!library_path.with_extension("tmp").exists());
+    }
+
+    /// A save is held back for what is left of its interval or of the quiet
+    /// time after the load, the longer; never before the first save.
+    #[test]
+    fn a_save_is_held_back_for_the_rest_of_its_interval() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(held_back(None, s(20), None), s(0), "none saved yet");
+        assert_eq!(held_back(Some(s(5)), s(20), None), s(15));
+        assert_eq!(held_back(Some(s(25)), s(20), None), s(0));
+        assert_eq!(held_back(Some(s(25)), s(20), Some(s(3))), s(3), "the quiet time");
+        assert_eq!(held_back(Some(s(18)), s(20), Some(s(1))), s(2));
+    }
+
+    /// A follow-up save asked for while one is due keeps the earlier time.
+    #[test]
+    fn the_earlier_follow_up_save_wins() {
+        let now = std::time::Instant::now();
+        let (soon, later) = (now + std::time::Duration::from_secs(2), now + std::time::Duration::from_secs(90));
+        assert_eq!(follow_up_at(None, later), later);
+        assert_eq!(follow_up_at(Some(soon), later), soon);
+        assert_eq!(follow_up_at(Some(later), soon), soon);
     }
 
     /// A key is new to the early list once.
