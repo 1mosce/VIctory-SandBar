@@ -387,6 +387,46 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY,",
             "STATS PANEL, CONTROLS, TOOLS, AND ADVANCED SWITCHES.",
         ],
+        "VICTORY_PANEL_FPS" => [
+            "FRAMES A SECOND, HOW LONG A FRAME TAKES, AND THE",
+            "LONGEST FRAME LATELY (A STUTTER SHOWS UP THERE).",
+            "",
+        ],
+        "VICTORY_PANEL_GAME" => [
+            "WHICH CONSOLE THE GAME THINKS IT RUNS ON (SERIES X OR S)",
+            "AND WHICH BUILD OF VICTORY THIS IS.",
+            "",
+        ],
+        "VICTORY_PANEL_PICTURE" => [
+            "THE SIZE THE GAME DRAWS AT AND THE SIZE SHOWN, DLSS AND",
+            "ITS MODEL, FRAME GENERATION, AND WHICH RAY TRACING RUNS.",
+            "",
+        ],
+        "VICTORY_PANEL_GPU" => [
+            "HOW LONG THE GPU WORKS ON A FRAME AND HOW LONG THE GAME",
+            "WAITS FOR IT. DRAWS A FRAME, AND DRAWS SKIPPED.",
+            "A BUSY GPU MEANS THE GPU LIMITS YOUR FPS.",
+        ],
+        "VICTORY_PANEL_MEMORY" => [
+            "THE RAM THE GAME USES, AND THE VIDEO MEMORY IT USES",
+            "OUT OF WHAT WINDOWS GIVES IT, PLUS SHARED MEMORY.",
+            "",
+        ],
+        "VICTORY_PANEL_CPU" => [
+            "HOW BUSY THE CPU IS: THE GAME AND THE WHOLE PC.",
+            "FREE RAM ON THE PC AND HOW MUCH MORE CAN BE COMMITTED.",
+            "",
+        ],
+        "VICTORY_PANEL_GRAPHS" => [
+            "THE LAST TWO MINUTES AS GRAPHS: FPS, THE GAME CPU USE,",
+            "ITS RAM AND ITS VIDEO MEMORY.",
+            "",
+        ],
+        "VICTORY_PANEL_COST" => [
+            "HOW MANY MICROSECONDS THE PANEL ITSELF TAKES A FRAME.",
+            "FOR TESTING. OFF BY DEFAULT.",
+            "",
+        ],
         "VICTORY_PANEL_SEE" => [
             "HOW MUCH OF THE GAME SHOWS THROUGH THE STATS PANEL.",
             "ITS TEXT STAYS SOLID. CHANGES AT ONCE.",
