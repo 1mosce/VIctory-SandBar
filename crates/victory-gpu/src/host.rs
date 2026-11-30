@@ -1428,6 +1428,15 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// `VICTORY_TEST_CLOSE_FAIL=n` (tests of the recovery): every n-th host list
+/// that closed is treated as one that did not.
+fn test_close_fail() -> bool {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    static CLOSES: AtomicU32 = AtomicU32::new(0);
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_TEST_CLOSE_FAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    every != 0 && (CLOSES.fetch_add(1, Ordering::Relaxed) + 1) % every == 0
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
@@ -11376,11 +11385,52 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = unsafe { self.list.Close() };
+        let closed = match closed {
+            Ok(()) if test_close_fail() => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)),
+            other => other,
+        };
+        if let Err(e) = closed
+            && !self.close_empty_after_failure(&e)
+        {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+    }
+
+    /// A list D3D12 refused to close (one invalid command in it: 0x80070057,
+    /// issues 4032 4035 4047 4081 3822 3987) ended the run. It was never
+    /// submitted, so it is reset with its own allocator and closed empty: its
+    /// work is left out of this one submission and the game goes on.
+    /// `VICTORY_CLOSE_RECOVER=0` ends the run as before; so does a run that
+    /// has had 1000 such lists, or a list that does not close empty either.
+    fn close_empty_after_failure(&self, e: &windows::core::Error) -> bool {
+        static RECOVERED: AtomicU32 = AtomicU32::new(0);
+        if std::env::var_os("VICTORY_CLOSE_RECOVER").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let n = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 1000 {
+            return false;
+        }
+        let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list was never submitted since it was last reset, and
+        // its allocator is the one it was recorded with.
+        let empty = unsafe { self.list.Reset(&allocator.0, None).and_then(|()| self.list.Close()) };
+        drop(allocator);
+        if let Err(again) = empty {
+            tracing::error!(error = %again, "a host command list that did not close could not be closed empty either");
+            return false;
+        }
+        if n <= 20 || n.is_power_of_two() {
+            tracing::error!(
+                error = %e,
+                lists_so_far = n,
+                "a host command list did not close: a command recorded into it was invalid; its work is left out of this submission and the game goes on (VICTORY_CLOSE_RECOVER=0 ends the run instead)"
+            );
+        }
+        true
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this

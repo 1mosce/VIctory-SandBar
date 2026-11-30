@@ -234,7 +234,8 @@ const ABOUT_SHADOW_LIFT: [&str; 3] = [
 const ITEMS: &[Item] = &[
     // At the top: what holds the frame rate back, and what helps (panel.rs, `Advisor`; F2).
     Item { var: "VICTORY_ADVISOR", label: "WHAT LIMITS FPS (F2)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    // The launcher's own choices.
+    // The launcher's own choices. ULTRA PERFORMANCE first: on, it overrides the rows below.
+    Item { var: "VICTORY_MENU_ULTRA", label: "ULTRA PERFORMANCE (LOWEST)", values: &[("0", "OFF"), ("1", "ON")], live: false },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("ultraperformance", "ULTRA PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
@@ -305,6 +306,11 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        "VICTORY_MENU_ULTRA" => [
+            "ON: THE LOWEST OF EVERYTHING FOR THE MOST FPS ON WEAK PCS:",
+            "SERIES S AT 640X360 (DLSS ULTRA PERF.), NO RAY TRACING,",
+            "NO EXTRA LIGHT PASSES. LOOKS MUCH WORSE. RESTART NEEDED.",
+        ],
         "VICTORY_ADVISOR" => [
             "A LINE AT THE TOP SAYS WHAT HOLDS THE FRAME RATE BACK",
             "(THE CARD, THE CPU, SHADERS STILL BEING MADE) AND WHAT",
@@ -2676,9 +2682,10 @@ mod tests {
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
         let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
+        // (from the console's row: the list scrolls)
+        menu.at = console;
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
-        menu.at = console;
         assert_eq!(menu.step(1), x);
         assert!(!menu.rows().contains(&s));
         "series-s".clone_into(&mut menu.values[console]);
