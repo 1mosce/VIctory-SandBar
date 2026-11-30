@@ -365,7 +365,21 @@ fn log() {
         crate::list::TRIMMED_LISTS.load(Relaxed),
     ];
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
-    let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
+    // At most once a minute: `HeapSummary` holds each heap's lock while it
+    // counts, and with 3.6 million blocks every allocation in the process
+    // waited for it. At every line (5 s) it froze the game 1.5-2 s each
+    // time, 37 frames over 500 ms in three minutes of play against 4
+    // without it (lowmem bench, 2026-11-30).
+    static HEAPS_LAST: AtomicU64 = AtomicU64::new(0);
+    let heaps_due = {
+        let now = crate::host::now_ms();
+        let last = HEAPS_LAST.load(Relaxed);
+        (last == 0 || now.saturating_sub(last) >= 60_000) && {
+            HEAPS_LAST.store(now.max(1), Relaxed);
+            true
+        }
+    };
+    let heaps = if heaps_due && std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
         let walk = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v == "2") { heap_walk() } else { None };
         format!(
