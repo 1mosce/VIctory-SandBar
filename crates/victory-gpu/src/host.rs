@@ -13371,6 +13371,12 @@ impl HostList {
         Some(source)
     }
 
+    /// `work` runs as the list is submitted, at this place among its submission-time steps (in
+    /// the order of the lists, on the submitting thread).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
