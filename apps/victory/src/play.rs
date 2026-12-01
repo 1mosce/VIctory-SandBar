@@ -70,6 +70,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
+    // a slot written with another texture shows what it showed until the new one's upload has
+    // run, not the neutral stand-in (discussion #4669, PR #4602); cam-city60: stand-in shown
+    // 77,554 times a minute at the old default, 0 at 2, same fps
+    ("VICTORY_KEEP_SHOWN", "2"),
     ("VICTORY_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
