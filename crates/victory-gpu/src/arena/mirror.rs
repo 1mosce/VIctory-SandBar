@@ -242,7 +242,7 @@ static REFUSALS: [AtomicU64; REFUSED] = [const { AtomicU64::new(0) }; REFUSED];
 /// Buffers and views made over the mirror, textures, textures detiled from
 /// it; ranges sent, their bytes and the microseconds the reading took;
 /// submissions that sent any.
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static COUNTS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 const BUFFERS: usize = 0;
 const TEXTURES: usize = 1;
 const DETILED: usize = 2;
@@ -271,6 +271,22 @@ const TEX_GPU: usize = 15;
 const TEX_GPU_BYTES: usize = 16;
 /// Bytes the write watch found the title's CPU wrote in the pool (sent).
 const SWEPT: usize = 17;
+/// Microseconds on the submitting thread: sending to the mirrors
+/// (`arena_uploads::send`), then (19 on) recording the pool's copy-back
+/// (`pool_back`): all of it, planning, its buffers, recording ([`timed`]).
+const SEND_US: usize = 18;
+
+/// Time on the submitting thread since `from`: 0 sending, 1 the copy-back.
+/// (2: planning it, 3: its buffers, 4: recording it.)
+pub(crate) fn timed(what: usize, from: std::time::Instant) {
+    COUNTS[SEND_US + what.min(4)].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The copy-back's parts (0), and bytes of new copy (1) and packed (2)
+/// buffers made.
+pub(crate) fn counted(what: usize, n: u64) {
+    COUNTS[23 + what.min(2)].fetch_add(n, Relaxed);
+}
 /// [`due`]'s tallies: blocks, then of their 4 KiB pages those in ranges the
 /// card reads, those in committed tiles outside them, and the rest.
 static DUE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -826,6 +842,26 @@ fn insert(set: &mut BTreeMap<usize, usize>, mut from: usize, mut to: usize) {
         to = to.max(b);
     }
     set.insert(from, to);
+}
+
+/// `[from, to)` of the pool, widened to [`BACK_BLOCK`], joined into `set`
+/// (a list's ranges shaders write over the pool's mirror, merged as they are
+/// declared, on the recording thread: the submission only joins the lists').
+pub(crate) fn join(set: &mut BTreeMap<usize, usize>, from: usize, to: usize) {
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (from, to) = (from.max(made.at), to.min(made.at + made.len));
+    if from >= to {
+        return;
+    }
+    let from = made.at + (from - made.at) / BACK_BLOCK * BACK_BLOCK;
+    let to = (made.at + (to - made.at).div_ceil(BACK_BLOCK) * BACK_BLOCK).min(made.at + made.len);
+    // (Inside one already: the common case, one look.)
+    if set.range(..=from).next_back().is_some_and(|(_, &end)| end >= to) {
+        return;
+    }
+    insert(set, from, to);
 }
 
 /// Whether `[from, to)` meets a range of `set`.
@@ -1439,14 +1475,22 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let per = |n: u64| n as f64 / frames;
-    let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept] =
+    let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept, send_us, pool_back_us, plan_us, take_us, record_us, parts, made_copy, made_out] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     census_write();
     if pool_on() {
         tracing::info!(
-            "pool mirror (VICTORY_POOL_MIRROR): a frame, {:.2} ms looking at the write watch, {:.2} MB found written by the title's CPU; shaders declared to write {:.2} MB in it; \
+            "pool mirror (VICTORY_POOL_MIRROR): a frame, on the submitting thread {:.2} ms sending, {:.2} ms recording the copy-back ({:.2} planning, {:.2} its buffers, {:.2} recording; {:.0} parts, {:.1} MB copy and {:.1} MB packed buffers made); {:.2} ms looking at the write watch, {:.2} MB found written by the title's CPU; shaders declared to write {:.2} MB in it; \
              {:.2} MB of pages the title's CPU wrote sent over such bytes; landed back: {:.2} MB read out of it twice, {:.3} MB put into title memory, \
              {:.2} ms on the landing thread, {:.1} submissions or blocks dropped unlanded; steps declared {:.1}, noted {:.1};              textures read from title memory over bytes shaders write in the mirror: {:.1} refreshes, {:.2} MB",
+            per(send_us) / 1e3,
+            per(pool_back_us) / 1e3,
+            per(plan_us) / 1e3,
+            per(take_us) / 1e3,
+            per(record_us) / 1e3,
+            per(parts),
+            per(made_copy) / 1e6,
+            per(made_out) / 1e6,
             per(sweep_us) / 1e3,
             per(swept) / 1e6,
             per(shader) / 1e6,

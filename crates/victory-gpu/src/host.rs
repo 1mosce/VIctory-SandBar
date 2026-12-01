@@ -4656,7 +4656,7 @@ struct Deferred {
     /// Ranges (title address, end) the list's shaders are declared to write
     /// over the pool's mirror (`crate::arena::mirror`): read back around
     /// each submission of it (`arena_uploads::pool_back`).
-    pool_writes: Vec<(usize, usize)>,
+    pool_writes: std::collections::BTreeMap<usize, usize>,
 }
 
 impl Deferred {
@@ -10494,7 +10494,10 @@ impl Host {
         // a list of its own that runs first, ahead of the first list's
         // prelude. After the lists' steps, which may write title memory (and
         // tell it).
+        let timed = std::time::Instant::now();
         let mut mirror_list = runs.first().and_then(|&first| arena_uploads::send(self, first));
+        crate::arena::mirror::timed(0, timed);
+        let timed = std::time::Instant::now();
         // The pool's mirror (`VICTORY_POOL_MIRROR`): what shaders may write in
         // it is read out of it before the lists and after them, to be landed
         // (`crate::arena::mirror`'s `land_backs`).
@@ -10502,6 +10505,7 @@ impl Host {
             Some((before, after)) => (Some(before), Some(after)),
             None => (None, None),
         };
+        crate::arena::mirror::timed(1, timed);
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
         for (run_idx, list) in runs.iter().enumerate() {
@@ -12539,13 +12543,13 @@ impl HostList {
     pub(crate) fn note_pool_write(&self, address: u64, len: u64) {
         let (a, b) = (address as usize, (address + len) as usize);
         if crate::arena::mirror::meets_pool(a, b) {
-            self.deferred().pool_writes.push((a, b));
+            crate::arena::mirror::join(&mut self.deferred().pool_writes, a, b);
         }
     }
 
     /// The ranges [`HostList::note_pool_write`] noted.
     pub(crate) fn pool_writes(&self) -> Vec<(usize, usize)> {
-        self.deferred().pool_writes.clone()
+        self.deferred().pool_writes.iter().map(|(&a, &b)| (a, b)).collect()
     }
 
     /// Whether shaders may have written any of `len` bytes from title

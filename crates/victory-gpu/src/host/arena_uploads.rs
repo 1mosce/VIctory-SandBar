@@ -55,7 +55,7 @@ impl Drop for InUse {
         if let Some(copier) = self.0.take() {
             let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             // (A few are enough: one or two submissions run at a time.)
-            if spare.len() < 8 {
+            if spare.len() < 64 {
                 spare.push(copier);
             }
         }
@@ -209,7 +209,10 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
     if ranges.is_empty() {
         return None;
     }
+    let t0 = std::time::Instant::now();
     let plan = crate::arena::mirror::back_plan(ranges);
+    crate::arena::mirror::timed(2, t0);
+    crate::arena::mirror::counted(0, plan.len() as u64);
     let total: u64 = plan.iter().map(|p| p.1 as u64).sum();
     if total == 0 {
         return None;
@@ -220,7 +223,11 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
     };
     let blocks = total / BLOCK;
     let cap = blocks.min(MAX_ENTRIES);
-    let Some(scratch) = Scratch::take(host, total, 16 + cap * ENTRY) else {
+    let t0 = std::time::Instant::now();
+    let scratch = Scratch::take(host, total, 16 + cap * ENTRY);
+    crate::arena::mirror::timed(3, t0);
+    let t0 = std::time::Instant::now();
+    let Some(scratch) = scratch else {
         crate::arena::mirror::refused(crate::arena::mirror::Refused::NoUpload);
         return None;
     };
@@ -308,6 +315,7 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
             .collect();
         crate::arena::mirror::verify_sent(number, data, runs);
     }
+    crate::arena::mirror::timed(4, t0);
     let data = scratch.out_data;
     crate::arena::mirror::back_sent(number, Box::new(scratch), data, cap as u32, items);
     Some((first, last))
@@ -421,21 +429,23 @@ impl Scratch {
     /// Buffers of at least `copy` and `out` bytes: given back ones, or new
     /// (sizes rounded up to 8 MiB).
     fn take(host: &Host, copy: u64, out: u64) -> Option<Scratch> {
-        const STEP: u64 = 8 << 20;
-        let (copy_size, out_size) = (copy.div_ceil(STEP) * STEP, out.div_ceil(STEP) * STEP);
+        // (Powers of two from 1 MiB: few sizes, so given back ones fit.)
+        let (copy_size, out_size) = (copy.max(1 << 20).next_power_of_two(), out.max(1 << 20).next_power_of_two());
         let (mut c, mut o) = (None, None);
         {
             let mut spare = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = spare.0.iter().position(|b| b.1 >= copy && b.1 <= copy_size * 2) {
+            // The smallest that holds it, up to four times its size.
+            if let Some(i) = (0..spare.0.len()).filter(|&i| spare.0[i].1 >= copy && spare.0[i].1 <= copy_size * 4).min_by_key(|&i| spare.0[i].1) {
                 c = Some(spare.0.swap_remove(i));
             }
-            if let Some(i) = spare.1.iter().position(|b| b.1 >= out && b.1 <= out_size * 2) {
+            if let Some(i) = (0..spare.1.len()).filter(|&i| spare.1[i].1 >= out && spare.1[i].1 <= out_size * 4).min_by_key(|&i| spare.1[i].1) {
                 o = Some(spare.1.swap_remove(i));
             }
         }
         let c = match c {
             Some(c) => c,
             None => {
+                crate::arena::mirror::counted(1, copy_size);
                 let made = host.uav_buffer_now(copy_size)?;
                 name(&made, || "pool mirror compare copy".into());
                 (made, copy_size)
@@ -444,6 +454,7 @@ impl Scratch {
         let o = match o {
             Some(o) => o,
             None => {
+                crate::arena::mirror::counted(2, out_size);
                 let (made, data) = host.shared_buffer_own(out_size)?;
                 name(&made, || "pool mirror compare out".into());
                 (made, out_size, data as usize)
@@ -459,10 +470,12 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let mut spare = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         // (A few of each: one or two submissions are in flight.)
-        if spare.0.len() < 6 {
+        // (Kept up to 512 MiB of copies on the card and 256 MiB packed: as
+        // many as the submissions between recording and landing use.)
+        if spare.0.iter().map(|b| b.1).sum::<u64>() + self.copy_size <= 512 << 20 {
             spare.0.push((self.copy.clone(), self.copy_size));
         }
-        if spare.1.len() < 6 {
+        if spare.1.iter().map(|b| b.1).sum::<u64>() + self.out_size <= 256 << 20 {
             spare.1.push((self.out.clone(), self.out_size, self.out_data));
         }
     }
