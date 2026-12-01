@@ -431,7 +431,7 @@ fn elsewhere_line(frames: f64) -> String {
     let mut all: Vec<(usize, (u64, u64, u64, usize))> = taken.into_iter().collect();
     let (buckets, n_all) = (all.len(), all.iter().map(|b| b.1.0).sum::<u64>());
     // (By time: the many small ones count.)
-    all.sort_unstable_by(|a, b| b.1.2.cmp(&a.1.2));
+    all.sort_unstable_by_key(|c| std::cmp::Reverse(c.1.2));
     all.truncate(8);
     let mut out = format!(" {buckets} buckets, {:.0} refreshes;", n_all as f64 / frames);
     for (bucket, (n, bytes, us, seen)) in all {
@@ -1630,7 +1630,7 @@ fn verify_land(upto: u64) {
         }
     }
     drop(seen);
-    worst.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    worst.sort_unstable_by_key(|w| std::cmp::Reverse(w.1));
     worst.truncate(12);
     let worst: Vec<String> = worst
         .iter()

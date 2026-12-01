@@ -132,7 +132,7 @@ fn protection(at: usize) -> Option<u32> {
 
 /// Whether the page `page` may wait: see the file.
 pub(crate) fn may_wait(page: usize) -> bool {
-    on() && page % (super::BLOCK / PAGE) != 0 && !crate::watch::guarded(page * PAGE, page * PAGE + PAGE)
+    on() && !page.is_multiple_of(super::BLOCK / PAGE) && !crate::watch::guarded(page * PAGE, page * PAGE + PAGE)
 }
 
 /// A landing's piece of one 64 KiB block: its `parts` (title address, the

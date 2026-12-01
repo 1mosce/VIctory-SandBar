@@ -135,7 +135,7 @@ pub(crate) fn census() {
     }
     let copies = FRONT_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut copies: Vec<_> = copies.into_iter().collect();
-    copies.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    copies.sort_by_key(|c| std::cmp::Reverse(c.1.1));
     out.push_str(&format!("; copies refreshed over the front since the last census: {}", copies.len()));
     for ((s, l, window, place, card, parts), (n, bytes)) in copies.iter().take(12) {
         out.push_str(&format!(
