@@ -1,5 +1,5 @@
-//! What holds the process's memory, said in the log every five seconds, in
-//! every build.
+//! What holds the process's memory, said in the log every five seconds
+//! (`VICTORY_PROCESS_MEMORY=1`; off by default).
 //!
 //! `copystat`'s memory lines (diagnostics builds) sort the process's memory
 //! by what the layer's own counters say. This looks at the address space
@@ -24,7 +24,11 @@
 //! there; the process heaps' retained free blocks can be asked for with
 //! `VICTORY_PROCESS_HEAPS=1` (it walks the process heaps, which takes their
 //! locks: off by default). The walk runs on a thread of its own, so a slow
-//! one holds up no frame; `VICTORY_PROCESS_MEMORY=0` leaves the line out.
+//! one holds up no frame directly; but with the title's ~38,000 views and
+//! 50 GB committed a walk outlasts the five seconds, and that thread took a
+//! core all the time: off, the game ran 24.1 fps against 23.0, its 1% low
+//! 13.9 against 12.0 (RTX 3080, Series S, 2026-12-01). So the line is asked
+//! for (`VICTORY_PROCESS_MEMORY=1`), as the diagnostics are.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -191,10 +195,10 @@ fn heaps() -> (u64, u64, usize) {
     }
 }
 
-/// Whether the line is made (`VICTORY_PROCESS_MEMORY=0`: not).
+/// Whether the line is made (`VICTORY_PROCESS_MEMORY=1`; off by default).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_some_and(|v| v == "1"))
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
