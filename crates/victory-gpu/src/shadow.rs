@@ -5939,6 +5939,12 @@ impl Shadow {
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
+        // (Over the pool's mirror, `crate::arena::mirror`: what the title
+        // wrote there is found with the submission's one asking, and sent.)
+        #[cfg(windows)]
+        if watched == NOT_WATCHED && self.place.is_some() && crate::arena::mirror::in_pool(self.start as usize) {
+            return true;
+        }
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
@@ -6155,6 +6161,8 @@ impl Shadow {
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
+        #[cfg(windows)]
+        crate::arena::mirror::census_wrote(address, len);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::wrote(self.face_side(), address, len);
         // In place the shaders write title memory itself: no snapshot, no
@@ -6164,6 +6172,10 @@ impl Shadow {
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
             list.note_batch_write(address, len);
+            #[cfg(windows)]
+            crate::arena::mirror::shader_wrote(address, len);
+            #[cfg(windows)]
+            list.note_pool_write(address, len.min(self.left(address)));
             // In place the shaders write title memory itself: no snapshot, no compare and nothing
             // to copy back. The range is still declared, so the copy machinery and the late waits
             // know a flight may write these title bytes: a CPU step that reads them (a refresh of
@@ -6231,8 +6243,14 @@ impl Shadow {
             return;
         }
         let _ = pipeline;
+        #[cfg(windows)]
+        crate::arena::mirror::census_wrote(address, len);
         if self.place.is_some() {
             list.note_batch_write(address, len);
+            #[cfg(windows)]
+            crate::arena::mirror::shader_wrote(address, len);
+            #[cfg(windows)]
+            list.note_pool_write(address, len.min(self.left(address)));
             // `VICTORY_LAND_IN_PLACE`: declared as `gpu_writes` declares a
             // write in place, so that with flights in the air a CPU step of
             // a later submission that reads these title bytes waits for the
@@ -6248,6 +6266,8 @@ impl Shadow {
                 let len = len.min(self.left(address));
                 if len != 0 {
                     self.written.store(true, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    crate::arena::mirror::pool_declared(address);
                     list.defer_gpu_write(self, address as usize, len as usize);
                 }
             }
@@ -9331,6 +9351,16 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // In the arena mirrored on the card (`VICTORY_ARENA_MIRROR=1`,
+        // `crate::arena::mirror`): placed over the mirror, which the
+        // writers' notices keep up to date; nothing here refreshes it.
+        // (Not remembered with the placed copies the title's mappings let
+        // go of: the mirror is ours, and a mapping is only a write to it.)
+        #[cfg(windows)]
+        if let Some(placed) = crate::arena::mirror::placed(key.0, len) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return BufferHit::Found(entry.shadow.clone());
+        }
         // In the card's own memory mapped for the CPU (`crate::cardpool`):
         // whole in the front, the title's bytes are the card's; across its
         // end, the card's side is one buffer over both heaps.
@@ -9964,6 +9994,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// A new copy of the window `[start, start + len)` of title memory outside
 /// buffers (not yet in [`LOOSE`]).
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // In the arena mirrored on the card (`crate::arena::mirror`): over the
+    // mirror, as a buffer there is ([`lookup_buffer`]).
+    #[cfg(windows)]
+    if let Some(placed) = crate::arena::mirror::placed(start, len) {
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+    }
     // In the card's own memory mapped for the CPU (`crate::cardpool`): the
     // title's bytes are the card's.
     #[cfg(windows)]

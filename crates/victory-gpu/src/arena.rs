@@ -30,6 +30,8 @@
 //! noted them ([`check`]).
 #![cfg(windows)]
 
+pub(crate) mod mirror;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -48,12 +50,15 @@ static END: AtomicUsize = AtomicUsize::new(0);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the arena is uploaded on write (`VICTORY_ARENA_UPLOAD=1`, or
-/// the check below). Read once: the arena is taken from the guards when it
-/// is reserved, for the rest of the run.
+/// the check below, or the mirror, which is driven by the same notices).
+/// Read once: the arena is taken from the guards when it is reserved, for
+/// the rest of the run.
 pub(crate) fn upload_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
+        ["VICTORY_ARENA_UPLOAD", "VICTORY_ARENA_UPLOAD_CHECK", "VICTORY_ARENA_MIRROR"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
     })
 }
 
@@ -183,6 +188,10 @@ pub(crate) fn wrote(at: usize, len: usize) {
 
 /// [`wrote`], told by the code at `by` (for the check's notes, [`Last`]).
 fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
+    // The mirror's bytes to send, first: a texture that sees the count
+    // raised below then finds them among the ones its submission sends
+    // (`mirror`'s notes).
+    mirror::wrote(at, len);
     // (Every channel comes through here: the card's memory's notices too.)
     crate::cardpool::card_written(at as u64, len as u64);
     let Some((at, len)) = part(at, len) else {

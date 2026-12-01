@@ -1589,6 +1589,31 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     })
 }
 
+/// The pages of `[start, end)` the journal has written that lie in the
+/// ranges the submission asked ahead (`ask_once`), with the asking that
+/// last found each, and the asking standing now. No kernel call: `None` if
+/// nothing is asked ahead.
+pub(crate) fn ahead_written(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    if j.ahead.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &(a, b) in &j.ahead {
+        let (a, b) = (a.max(first), b.min(last));
+        if a >= b {
+            continue;
+        }
+        if j.sync_epochs {
+            out.extend(WRITTEN_EPOCHS.collect_range(a, b));
+        } else {
+            out.extend(j.written.range(a..b).map(|(&p, &w)| (p, w)));
+        }
+    }
+    Some((j.ahead_asked, out))
+}
+
 /// Asks the same journal as [`writes`] when only the presence of a newer
 /// write matters. Texture refreshes avoid collecting the page records.
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
@@ -2213,6 +2238,9 @@ fn arena_due_noted(first: usize, last: usize) {
     if noted.is_empty() {
         return;
     }
+    // The arena mirrored on the card has no asking of its own: it sends
+    // these blocks too (`crate::arena::mirror`).
+    crate::arena::mirror::due(&noted);
     let mut j = journal_mut();
     let now = next_asking();
     // As in `owner_wrote`.
@@ -2222,6 +2250,17 @@ fn arena_due_noted(first: usize, last: usize) {
     for block in noted {
         j.note(block, WHOLE, now);
     }
+}
+
+/// For the arena mirrored on the card (`crate::arena::mirror`), at each
+/// submission: the title's other views of the arena's `[at, end)` are
+/// covered and its due blocks noted, as an asking of that range would
+/// ([`writes_with`]). The mirror's ranges are placed copies, which ask
+/// nothing, so without this their due blocks would never be told.
+pub(crate) fn arena_sweep(at: usize, end: usize) {
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    arena_cover(first, last);
+    arena_due_noted(first, last);
 }
 
 /// The arena's blocks of `[first, last)` that are due or whose views changed
@@ -3054,6 +3093,7 @@ fn placeholders_freed(at: usize, len: usize) {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    crate::arena::mirror::pool_allocated(at, len);
     refusals_given(at, len);
     if len == 0 || !known_holes() {
         return;

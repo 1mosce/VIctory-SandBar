@@ -130,10 +130,12 @@ static CARD_WRITES: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::
 static CARD_NOTICES: AtomicU64 = AtomicU64::new(0);
 
 /// `[at, at + len)` of title memory was written: if it lies in the card's
-/// memory, its blocks' count goes up.
+/// memory, or in the arena mirrored on the card (`crate::arena::mirror`,
+/// whose textures are detiled on the card the same way), its blocks' count
+/// goes up.
 pub(crate) fn card_written(at: u64, len: u64) {
     const BLOCK: u64 = 64 << 10;
-    if len == 0 || !in_front(at, len) {
+    if len == 0 || !(in_front(at, len) || crate::arena::mirror::counts(at, len)) {
         return;
     }
     let n = CARD_NOTICES.fetch_add(1, Relaxed) + 1;

@@ -4653,6 +4653,10 @@ struct Deferred {
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
     held: Vec<Box<dyn Send>>,
+    /// Ranges (title address, end) the list's shaders are declared to write
+    /// over the pool's mirror (`crate::arena::mirror`): read back around
+    /// each submission of it (`arena_uploads::pool_back`).
+    pool_writes: Vec<(usize, usize)>,
 }
 
 impl Deferred {
@@ -4701,6 +4705,7 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
         self.batch_writes = None;
+        self.pool_writes.clear();
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
@@ -7419,6 +7424,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+mod arena_uploads;
 mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
@@ -9418,6 +9424,8 @@ impl Host {
                 );
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                // The pool's mirror: what these flights' shaders changed there.
+                crate::arena::mirror::land_backs(flights.iter().map(|f| f.number).max().unwrap_or(0));
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -10481,16 +10489,40 @@ impl Host {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
         }
+        // The arena mirrored on the card (`VICTORY_ARENA_MIRROR=1`): its new
+        // tiles mapped, and what its writers told up to now copied into it by
+        // a list of its own that runs first, ahead of the first list's
+        // prelude. After the lists' steps, which may write title memory (and
+        // tell it).
+        let mut mirror_list = runs.first().and_then(|&first| arena_uploads::send(self, first));
+        // The pool's mirror (`VICTORY_POOL_MIRROR`): what shaders may write in
+        // it is read out of it before the lists and after them, to be landed
+        // (`crate::arena::mirror`'s `land_backs`).
+        let (mut pool_before, pool_after) = match arena_uploads::pool_back(self, runs, this_submission) {
+            Some((before, after)) => (Some(before), Some(after)),
+            None => (None, None),
+        };
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
         for (run_idx, list) in runs.iter().enumerate() {
             firsts.push(lists.len());
+            // (Inside the first list's part, so that whatever sends or times
+            // the lists by part sends it with them.)
+            if let Some(copies) = mirror_list.take() {
+                lists.push(Some(copies));
+            }
+            if let Some(before) = pool_before.take() {
+                lists.push(Some(before));
+            }
             if let Some((_, prelude)) = recorded_iter.next_if(|((idx, _), _)| *idx == run_idx)
                 && let Some(prelude) = prelude
             {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
+        }
+        if let Some(after) = pool_after {
+            lists.push(Some(after));
         }
         batch.fill();
         next("submit: the last refreshes");
@@ -12501,6 +12533,21 @@ impl HostList {
         }
     }
 
+    /// Shaders of the list may write `len` bytes from title `address` on, in
+    /// place: noted if over the pool's mirror ([`Deferred::pool_writes`]).
+    #[cfg(windows)]
+    pub(crate) fn note_pool_write(&self, address: u64, len: u64) {
+        let (a, b) = (address as usize, (address + len) as usize);
+        if crate::arena::mirror::meets_pool(a, b) {
+            self.deferred().pool_writes.push((a, b));
+        }
+    }
+
+    /// The ranges [`HostList::note_pool_write`] noted.
+    pub(crate) fn pool_writes(&self) -> Vec<(usize, usize)> {
+        self.deferred().pool_writes.clone()
+    }
+
     /// Whether shaders may have written any of `len` bytes from title
     /// `address` on since the last batched clamp (true if none was noted).
     pub(crate) fn batch_written(&self, address: u64, len: u64) -> bool {
@@ -13190,6 +13237,11 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    // Over the pool's mirror: read out of it around the
+                    // submission, to be landed (`arena_uploads::pool_back`).
+                    if shadow.in_place() && crate::arena::mirror::in_pool(*address) {
+                        crate::arena::mirror::pool_wrote(*address, *len);
+                    }
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -16385,6 +16437,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         card_fills::line(frames);
+        crate::arena::mirror::line(frames);
         land_diff::line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

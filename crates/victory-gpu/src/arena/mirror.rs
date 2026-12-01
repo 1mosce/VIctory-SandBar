@@ -1,0 +1,1528 @@
+//! The arena mirrored on the card (`VICTORY_ARENA_MIRROR=1`, off by
+//! default; an experiment, with `VICTORY_ARENA_UPLOAD` implied): one buffer
+//! of the card's as big as the arena, whose bytes the title's CPU memory
+//! sends one way, told by the writers' notices alone. No copy has a CPU
+//! side, nothing is compared, snapshotted or landed.
+//!
+//! Why, measured with the copy counter and the upload-on-write check
+//! (RTX 3080, Series S profile, 2026-12-01): the title's CPU never reads the
+//! arena, no shader writes there that the title reads back, and every writer
+//! tells what it wrote (DirectStorage, file reads, remaps, Bink frames, our
+//! own copies, and the title's stores through its other views, which the
+//! guards on those views turn into due blocks: `crate::watch`'s
+//! `arena_cover`). So the arena needs no host copy per buffer, each with a
+//! CPU side and a compare: one place on the card for each byte, sent when a
+//! notice says it changed, is all of it.
+//!
+//! How:
+//! - The mirror is a reserved buffer per 1 GiB window of the arena ([`WINDOW`],
+//!   each made when a range first asks for it; one buffer over all 16 GiB
+//!   lost the device at ~1 GB of tiles with the debug layer finding
+//!   nothing, see [`WINDOW`]); its 64 KiB tiles are given memory (default heaps of [`CHUNK`] bytes) the
+//!   first time a buffer, view or texture over them is made ([`placed`],
+//!   [`texture`]). Their mapping goes to the host's queue from the
+//!   submitting thread, ahead of that submission's copies and lists
+//!   ([`map_pending`]). The first run mapped them from the title's recording
+//!   threads, beside the queue's other calls, and lost the device as an
+//!   invalid call within a minute (2026-12-01, ~1 GB of tiles; which call
+//!   was not known): that is ruled out here, and so is a prelude of the
+//!   title's first list recorded for the copies alone.
+//! - A buffer or view over arena addresses is a copy in place over the
+//!   mirror (`crate::shadow`'s `Shadow::placed`), so the refresh, compare
+//!   and landing paths pass it by as they pass every placed copy. Its whole
+//!   range is marked to be sent once, when it is made.
+//! - What is to be sent ([`DIRTY`]) is fed by every writer's notice
+//!   (`crate::arena`'s `wrote`) and by the due blocks of the title's stores
+//!   through its other views ([`due`]). At each submission, after its lists'
+//!   steps and before its first list, the ranges in committed tiles are read
+//!   from title memory into upload memory and copied into the mirror
+//!   (`crate::host`'s `arena_uploads`, a list of its own that runs first).
+//!   The title writes before it submits (the console's rule, measured: ~2%
+//!   of the ranges a submission reads are written while it runs, rings and
+//!   streaming), so once per submission is enough.
+//! - A texture there is detiled on the card from the mirror, as one in the
+//!   card's memory is (`crate::texture`'s `Staging::card`): it is detiled
+//!   again when a notice came for its blocks since (`crate::cardpool`'s
+//!   `card_generation`, which counts the arena's notices with the mirror
+//!   on). The count goes up when a notice comes (after its bytes are marked
+//!   to be sent), so a texture the submission's steps look at is detiled in
+//!   that submission, behind the copies; and again for what a submission
+//!   sends (`crate::host`'s `arena_uploads`), so one that looked between the
+//!   taking and a later notice is detiled once more at the next.
+//!
+//! Refused (and made as before): a range across the arena's edge or a
+//! window's, past
+//! `VICTORY_ARENA_MIRROR_MB` (MiB of tiles, 6144 by default), or with no
+//! mirror or heap to be had; a texture the card cannot detile.
+//!
+//! `VICTORY_ARENA_COVER_STATS=1` (with the above; off by default): what the
+//! due blocks bring per frame, and how much of it lies in ranges the card
+//! reads (the mirror's buffers, views and textures) - if next to nothing,
+//! the guards on the arena's other views are not needed for the mirror. With
+//! it every view of the whole arena is covered at each submission, not only
+//! those over the mirror's tiles: a measurement, which guards more.
+//!
+//! The title's 1277 MiB pool (`VICTORY_POOL_MIRROR=<MiB>`, the size of the
+//! allocation to take, off by default): a second region mirrored the same
+//! way. Its title memory stays where it is (the title's CPU reads it a
+//! lot); the card's buffers and views over it are placed over its mirror.
+//! What to send comes from the write watch's journal (one look over the
+//! mirrored tiles per submission, [`sweep`], not one per copy), and from
+//! the writers' notices. What shaders write there stays in the mirror, as
+//! `VICTORY_WC_NO_BACK` leaves it for write-combined copies (the pool is
+//! write-combined): counted, with the bytes the title's CPU wrote beside
+//! them that a send then carried over them ([`line`]).
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+/// A tile of a reserved buffer.
+const TILE: usize = 64 << 10;
+/// The heaps the tiles are taken from.
+const CHUNK: u64 = 64 << 20;
+const CHUNK_TILES: u32 = (CHUNK / TILE as u64) as u32;
+/// The mirror is a reserved buffer of its own per window of this many bytes
+/// of the arena: one buffer over the whole 16 GiB lost the device with
+/// ~1 GB of tiles mapped while the title loaded (2026-12-01, twice, the
+/// D3D12 debug layer finding nothing: below the runtime). A range must lie
+/// inside one window.
+const WINDOW: usize = 1 << 30;
+const WINDOW_TILES: usize = WINDOW / TILE;
+/// Regions one `UpdateTileMappings` call takes at most.
+const REGIONS: usize = 64;
+/// Ranges sent are read in pieces of at most this (the lists' upload
+/// memory comes in chunks of 4 MiB).
+pub(crate) const PIECE: usize = 4 << 20;
+
+/// Whether the arena is mirrored (`VICTORY_ARENA_MIRROR=1`). Read once and
+/// not through `VICTORY_AB`: the arena's buffers are made over the mirror for
+/// the rest of the run.
+pub(crate) fn asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_MIRROR").is_some_and(|v| v == "1"))
+}
+
+/// Whether the mirror is in use: asked for, and the arena taken
+/// (`crate::arena`, upload on write).
+#[inline]
+pub(crate) fn on() -> bool {
+    asked() && super::range().is_some()
+}
+
+/// Whether textures in the arena are detiled from the mirror
+/// (`VICTORY_ARENA_MIRROR_TEXTURES=1`, off by default). Off, their raw bytes
+/// stay in the PC's memory (staging) and only buffers and views take tiles:
+/// with them on (2026-12-01, RTX 3080, Series S) the arena was textures
+/// only, and their raw bytes took 3.5 GB of the card beside the detiled
+/// textures, past its budget (missing textures, 18.8 fps against 21.6).
+/// Whether a texture at `at` is detiled from a mirror: in the pool's with
+/// [`pool_textures`], in the arena's with [`textures`].
+pub(crate) fn textures_at(at: u64) -> bool {
+    in_pool(at as usize) && pool_textures() || textures()
+}
+
+/// `VICTORY_POOL_MIRROR_TEXTURES=1` (off by default): textures in the pool
+/// detiled from its mirror. Off, they are read from title memory as before:
+/// with them on they flickered (2026-12-01), render targets kept off or not.
+fn pool_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MIRROR_TEXTURES").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_MIRROR_TEXTURES").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_ARENA_COVER_STATS=1`: the due blocks' line ([`due`]).
+fn stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_COVER_STATS").is_some_and(|v| v == "1"))
+}
+
+/// The most tiles given memory (`VICTORY_ARENA_MIRROR_MB`, MiB; 6144).
+fn most_tiles() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_ARENA_MIRROR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144);
+        (mb << 20) / TILE as u64
+    })
+}
+
+/// The mirror: the arena it is made for, its windows' reserved buffers
+/// (each made when a range first asks for it), which tiles have been given
+/// memory (a bit each, set when given out, [`commit`]) and which are mapped
+/// on the queue ([`map_pending`], which never maps one twice).
+struct Made {
+    /// 0 the arena, 1 the pool ([`made_by`]).
+    idx: u8,
+    /// The write watch's asking the pool's last look went up to ([`sweep`]).
+    asked: AtomicU64,
+    /// The pool's pages: the asking that found each written, as last sent
+    /// (none for the arena).
+    sent: Box<[AtomicU64]>,
+    at: usize,
+    len: usize,
+    windows: Box<[OnceLock<Option<Window>>]>,
+    committed: Box<[AtomicU64]>,
+    mapped: Box<[AtomicU64]>,
+}
+
+/// A window's reserved buffer and its card address.
+struct Window {
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+/// Windows made, for the frame line.
+static WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: D3D12 objects are free-threaded; the bits are atomics.
+unsafe impl Send for Made {}
+// SAFETY: as above.
+unsafe impl Sync for Made {}
+
+/// Made once, the first time a range asks for it with the arena taken
+/// (`None`: it could not be; said once, and every range is refused).
+static MADE: OnceLock<Option<Made>> = OnceLock::new();
+
+/// The heaps the tiles have, and how many tiles of the last are given.
+struct Heaps {
+    heaps: Vec<ID3D12Heap>,
+    used: u32,
+    tiles: u64,
+    /// Mappings given out and not yet put on the queue ([`map_pending`]):
+    /// the first tile, how many, the heap and the tile in it.
+    pending: Vec<(u8, u32, u32, ID3D12Heap, u32)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Heaps {}
+
+static HEAPS: Mutex<Heaps> = Mutex::new(Heaps { heaps: Vec::new(), used: 0, tiles: 0, pending: Vec::new() });
+
+/// The ranges to send, start to end, apart and not touching; every one in
+/// committed tiles.
+static DIRTY: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The ranges the card reads through the mirror (its buffers, views and
+/// textures), for [`due`]'s line only (`VICTORY_ARENA_COVER_STATS=1`).
+static USED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Why a range was not made over the mirror.
+#[derive(Clone, Copy)]
+pub(crate) enum Refused {
+    /// It reaches past the arena's edge.
+    Edge,
+    /// The mirror could not be made.
+    NoMirror,
+    /// `VICTORY_ARENA_MIRROR_MB` is reached.
+    Full,
+    /// No heap for its tiles.
+    NoHeap,
+    /// It reaches across a window's edge ([`WINDOW`]).
+    AcrossWindows,
+    /// A texture the card cannot detile.
+    NoDetile,
+    /// In the pool, over memory shaders write (`VICTORY_POOL_MIRROR_LIST`),
+    /// or the census is taken (`VICTORY_POOL_CENSUS`).
+    Written,
+    /// No upload memory at a submission: its bytes are sent at the next.
+    NoUpload,
+}
+
+const REFUSED: usize = Refused::NoUpload as usize + 1;
+const REFUSED_NAMES: [&str; REFUSED] = ["across the arena's edge", "no mirror", "mirror full", "no heap", "across a 1 GiB window", "texture not detiled on the card", "pool memory shaders write (or the census)", "no upload memory (sent later)"];
+
+/// Since the last frame line.
+static REFUSALS: [AtomicU64; REFUSED] = [const { AtomicU64::new(0) }; REFUSED];
+/// Buffers and views made over the mirror, textures, textures detiled from
+/// it; ranges sent, their bytes and the microseconds the reading took;
+/// submissions that sent any.
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+const BUFFERS: usize = 0;
+const TEXTURES: usize = 1;
+const DETILED: usize = 2;
+const SENT: usize = 3;
+const SENT_BYTES: usize = 4;
+const SENT_US: usize = 5;
+const SUBMISSIONS: usize = 6;
+/// Tile mappings put on the queue.
+const MAPPINGS: usize = 7;
+/// The pool's looks at the write watch, microseconds; bytes shaders were
+/// declared to write in its mirror; bytes of pages the title's CPU wrote,
+/// sent over what shaders were declared to write.
+const SWEEP_US: usize = 8;
+const SHADER_BYTES: usize = 9;
+const CLOBBERED: usize = 10;
+/// The pool's copy-back ([`land_backs`]): bytes read out of the mirror (each
+/// twice), bytes put into title memory, microseconds landing, submissions
+/// whose reads were dropped unlanded.
+const BACK_READ: usize = 11;
+const BACK_PUT: usize = 12;
+const BACK_US: usize = 13;
+const BACK_LOST: usize = 14;
+/// Textures over the pool read from title memory (not the mirror) whose
+/// bytes shaders were declared to write over the mirror: refreshes, bytes.
+const TEX_GPU: usize = 15;
+const TEX_GPU_BYTES: usize = 16;
+/// Bytes the write watch found the title's CPU wrote in the pool (sent).
+const SWEPT: usize = 17;
+/// [`due`]'s tallies: blocks, then of their 4 KiB pages those in ranges the
+/// card reads, those in committed tiles outside them, and the rest.
+static DUE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn refused(why: Refused) {
+    REFUSALS[why as usize].fetch_add(1, Relaxed);
+}
+
+/// The mirror, made now if it is not yet (with the arena taken).
+fn made() -> Option<&'static Made> {
+    let (at, end) = super::range()?;
+    let made = MADE.get_or_init(|| make(at, end - at)).as_ref()?;
+    // (The arena freed and another taken: not this mirror's.)
+    (made.at == at && made.len == end - at).then_some(made)
+}
+
+fn make(at: usize, len: usize) -> Option<Made> {
+    crate::host::host()?;
+    let tiles = len.div_ceil(TILE);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        bytes = format_args!("{len:#x}"),
+        window_mb = WINDOW >> 20,
+        most_mb = (most_tiles() * TILE as u64) >> 20,
+        "arena mirror: a reserved buffer per window of the arena, made when first asked for; tiles get memory as buffers, views and textures are made over them (VICTORY_ARENA_MIRROR=1)"
+    );
+    let _ = tiles;
+    Some(region(0, at, len))
+}
+
+/// A region's mirror, nothing of it made yet.
+fn region(idx: u8, at: usize, len: usize) -> Made {
+    let tiles = len.div_ceil(TILE);
+    let words = || (0..tiles.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+    Made {
+        idx,
+        asked: AtomicU64::new(0),
+        sent: if idx == 1 { (0..len.div_ceil(4096)).map(|_| AtomicU64::new(0)).collect() } else { Box::new([]) },
+        at,
+        len,
+        windows: (0..len.div_ceil(WINDOW)).map(|_| OnceLock::new()).collect(),
+        committed: words(),
+        mapped: words(),
+    }
+}
+
+/// The pool's mirror (`VICTORY_POOL_MIRROR`), made when the title allocates
+/// it ([`pool_allocated`]).
+static POOL: OnceLock<Option<Made>> = OnceLock::new();
+
+/// The size of the allocation `VICTORY_POOL_MIRROR` takes, in bytes.
+fn pool_size() -> Option<usize> {
+    static SIZE: OnceLock<Option<usize>> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MIRROR").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&mb| mb > 0).map(|mb| mb << 20)
+    })
+}
+
+/// Whether title address `at` lies in the pool's mirror.
+#[inline]
+pub(crate) fn in_pool(at: usize) -> bool {
+    POOL.get().and_then(Option::as_ref).is_some_and(|m| (m.at..m.at + m.len).contains(&at))
+}
+
+/// Whether `[at, end)` meets the pool's mirror.
+#[inline]
+pub(crate) fn meets_pool(at: usize, end: usize) -> bool {
+    POOL.get().and_then(Option::as_ref).is_some_and(|m| at < m.at + m.len && end > m.at)
+}
+
+/// A texture over `[at, at + len)` of the pool is refreshed from title
+/// memory, not the mirror: counted if shaders were declared to write there.
+pub(crate) fn texture_read(at: usize, len: usize) {
+    if !meets_pool(at, at + len) {
+        return;
+    }
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if meets(&gpu, at, at + len) {
+        drop(gpu);
+        COUNTS[TEX_GPU].fetch_add(1, Relaxed);
+        COUNTS[TEX_GPU_BYTES].fetch_add(len as u64, Relaxed);
+    }
+}
+
+/// Whether the pool is mirrored.
+#[inline]
+pub(crate) fn pool_on() -> bool {
+    POOL.get().is_some_and(Option::is_some)
+}
+
+/// The title allocated `[at, at + len)`: the pool, if it is the one
+/// `VICTORY_POOL_MIRROR` asks for (the first of its size).
+pub(crate) fn pool_allocated(at: usize, len: usize) {
+    if pool_size() != Some(len) || POOL.get().is_some() {
+        return;
+    }
+    if POOL.set(Some(region(1, at, len))).is_ok() {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            bytes = format_args!("{len:#x}"),
+            "pool mirror: the title's pool mirrored on the card, a reserved buffer per window, tiles as buffers and views are made over them; \
+             sent as the write watch and the writers tell (VICTORY_POOL_MIRROR)"
+        );
+    }
+}
+
+/// `VICTORY_POOL_CENSUS=<file>` (with `VICTORY_POOL_MIRROR`): nothing of the
+/// pool is mirrored; the ranges shaders are declared to write there, as
+/// offsets from its start, are written to the file at each frame line, for
+/// `VICTORY_POOL_MIRROR_LIST`.
+fn census_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("VICTORY_POOL_CENSUS").filter(|p| !p.is_empty()).map(Into::into)).as_deref()
+}
+
+/// The census's ranges, offsets from the pool's start.
+static CENSUS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// `VICTORY_POOL_MIRROR_LIST=<file>`: the ranges of the pool shaders write
+/// (offsets, `0xoffset+0xbytes` a line, as the census writes them), which
+/// stay off the mirror (copies as always, what shaders write landed): only
+/// the rest is mirrored. Unset: all of it.
+fn written_list() -> &'static BTreeMap<usize, usize> {
+    static LIST: OnceLock<BTreeMap<usize, usize>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut list = BTreeMap::new();
+        let Some(path) = std::env::var_os("VICTORY_POOL_MIRROR_LIST").filter(|p| !p.is_empty()) else {
+            return list;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!("VICTORY_POOL_MIRROR_LIST: not read, the whole pool mirrored: {e}");
+                return list;
+            }
+        };
+        let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        for line in text.lines() {
+            if let Some((at, len)) = line.split('#').next().and_then(|l| l.trim().split_once('+'))
+                && let (Some(at), Some(len)) = (hex(at), hex(len))
+            {
+                insert(&mut list, at, at + len);
+            }
+        }
+        tracing::info!(
+            ranges = list.len(),
+            mb = list.iter().map(|(a, b)| b - a).sum::<usize>() >> 20,
+            "VICTORY_POOL_MIRROR_LIST: pool memory shaders write, kept off the mirror"
+        );
+        list
+    })
+}
+
+/// Shaders of a submission may write `[at, at + len)` (every copy's
+/// declaration, `crate::shadow`): in the pool, noted for the census.
+pub(crate) fn census_wrote(at: u64, len: u64) {
+    if census_path().is_none() {
+        return;
+    }
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (from, to) = ((at as usize).max(made.at), (at as usize).saturating_add(len as usize).min(made.at + made.len));
+    if from < to {
+        insert(&mut CENSUS.lock().unwrap_or_else(|e| e.into_inner()), from - made.at, to - made.at);
+    }
+}
+
+/// The census to its file (at the frame line).
+fn census_write() {
+    let Some(path) = census_path() else {
+        return;
+    };
+    let census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = format!("# pool memory shaders were declared to write: {} ranges, {} MiB\n", census.len(), census.iter().map(|(a, b)| b - a).sum::<usize>() >> 20);
+    for (a, b) in census.iter() {
+        text.push_str(&format!("{a:#x}+{:#x}\n", b - a));
+    }
+    drop(census);
+    if let Err(e) = std::fs::write(path, text) {
+        tracing::warn!("VICTORY_POOL_CENSUS: not written: {e}");
+    }
+}
+
+/// A region's mirror by its index.
+fn made_by(idx: u8) -> Option<&'static Made> {
+    match idx {
+        0 => MADE.get().and_then(Option::as_ref),
+        _ => POOL.get().and_then(Option::as_ref),
+    }
+}
+
+/// The mirror (made) holding title address `at`.
+fn region_of(at: usize) -> Option<&'static Made> {
+    [0, 1].into_iter().filter_map(made_by).find(|m| (m.at..m.at + m.len).contains(&at))
+}
+
+impl Made {
+    /// Window `i`'s buffer, made now if it is not yet (`None`: it could not
+    /// be; said once).
+    fn window(&self, i: usize) -> Option<&Window> {
+        self.windows
+            .get(i)?
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                let bytes = WINDOW.min(self.len - i * WINDOW) as u64;
+                let mut buffer: Option<ID3D12Resource> = None;
+                // SAFETY: a valid description; the out pointer is ours.
+                let made = unsafe {
+                    host.device.CreateReservedResource(&crate::cardpool::buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                };
+                let buffer = match (made, buffer) {
+                    (Ok(()), Some(buffer)) => buffer,
+                    (made, _) => {
+                        tracing::warn!(error = ?made.err(), window = i, bytes, "arena mirror: CreateReservedResource failed for a window; its ranges are made as before");
+                        return None;
+                    }
+                };
+                let at = self.at + i * WINDOW;
+                crate::host::name(&buffer, || format!("the arena {at:#x}+{bytes:#x} mirrored"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                WINDOWS.fetch_add(1, Relaxed);
+                Some(Window { buffer, gpu })
+            })
+            .as_ref()
+    }
+
+    /// The made window over title address `at` (in the arena), and the
+    /// offset of `at` in it.
+    fn window_of(&self, at: usize) -> Option<(&Window, u64)> {
+        let window = self.windows.get((at - self.at) / WINDOW)?.get()?.as_ref()?;
+        Some((window, ((at - self.at) % WINDOW) as u64))
+    }
+
+    fn is_committed(&self, tile: usize) -> bool {
+        self.committed.get(tile / 64).is_some_and(|w| w.load(SeqCst) & (1 << (tile % 64)) != 0)
+    }
+
+    /// The tiles of `[from, to)` (tile numbers) with memory, as runs.
+    fn committed_runs(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        runs(&self.committed, from, to)
+    }
+}
+
+/// The set bits of `[from, to)` of `bits`, as runs.
+fn runs(bits: &[AtomicU64], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut tile = from;
+    while tile < to {
+        let word = bits.get(tile / 64).map_or(0, |w| w.load(SeqCst));
+        if word == 0 && tile.is_multiple_of(64) {
+            tile += 64;
+            continue;
+        }
+        // (A word all set, whole, at once.)
+        if word == u64::MAX && tile.is_multiple_of(64) && tile + 64 <= to {
+            match runs.last_mut() {
+                Some(last) if last.1 == tile => last.1 = tile + 64,
+                _ => runs.push((tile, tile + 64)),
+            }
+            tile += 64;
+            continue;
+        }
+        if word & (1 << (tile % 64)) != 0 {
+            match runs.last_mut() {
+                Some(last) if last.1 == tile => last.1 = tile + 1,
+                _ => runs.push((tile, tile + 1)),
+            }
+        }
+        tile += 1;
+    }
+    runs
+}
+
+/// Gives the tiles over title memory `[at, at + len)` (in the arena) memory;
+/// a heap of the mirror's, for the copy in place to hold. The tiles count as
+/// committed from here on (what is written there is kept to be sent), and
+/// their mapping is put on the queue by the submitting thread, in front of
+/// the copies of the next submission ([`map_pending`]): never from the
+/// title's threads, beside the queue's other calls.
+fn commit(made: &Made, at: usize, len: usize) -> Result<ID3D12Heap, Refused> {
+    let (from, to) = ((at - made.at) / TILE, (at + len - made.at).div_ceil(TILE));
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let missing: Vec<usize> = (from..to).filter(|&tile| !made.is_committed(tile)).collect();
+    if heaps.tiles + missing.len() as u64 > most_tiles() {
+        return Err(Refused::Full);
+    }
+    let host = crate::host::host().ok_or(Refused::NoHeap)?;
+    let mut i = 0;
+    while i < missing.len() {
+        if heaps.heaps.is_empty() || heaps.used == CHUNK_TILES {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: CHUNK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: a valid description; the out pointer is ours.
+            let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            let Some(heap) = heap.filter(|_| made_heap.is_ok()) else {
+                tracing::warn!(error = ?made_heap.err(), "arena mirror: CreateHeap failed; no heap for its tiles");
+                return Err(Refused::NoHeap);
+            };
+            // The mirror is the card's only copy of what it holds: as any
+            // memory the card reads, not first to go nor last.
+            crate::cardpool::set_priority(&host.device, &heap, D3D12_RESIDENCY_PRIORITY_NORMAL);
+            heaps.heaps.push(heap);
+            heaps.used = 0;
+        }
+        // A run of missing tiles next to each other, as far as the heap goes.
+        let first = missing[i];
+        let room = (CHUNK_TILES - heaps.used) as usize;
+        let mut n = 1;
+        // (And as far as the window goes: a mapping is of one window's buffer.)
+        let room = room.min(WINDOW_TILES - first % WINDOW_TILES);
+        while n < room && i + n < missing.len() && missing[i + n] == first + n {
+            n += 1;
+        }
+        let heap = heaps.heaps.last().expect("a heap was made above").clone();
+        let offset = heaps.used;
+        heaps.pending.push((made.idx, first as u32, n as u32, heap, offset));
+        for tile in first..first + n {
+            made.committed[tile / 64].fetch_or(1 << (tile % 64), SeqCst);
+        }
+        heaps.used += n as u32;
+        heaps.tiles += n as u64;
+        i += n;
+    }
+    heaps.heaps.first().cloned().ok_or(Refused::NoHeap)
+}
+
+/// Puts the mappings [`commit`] gave out on `queue`: on the submitting
+/// thread, before the submission's copies and lists go to the queue. Each is
+/// checked against its window and its heap first, and a tile already mapped
+/// is never mapped again (either is said and left out: its tiles stay without
+/// memory, read as zeros). Runs next to each other in the window and in the
+/// heap are joined, and one call takes at most [`REGIONS`] of one window
+/// and one heap. The device is asked after them, so that a removal they
+/// caused is named.
+pub(crate) fn map_pending(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let pending = std::mem::take(&mut HEAPS.lock().unwrap_or_else(|e| e.into_inner()).pending);
+    if pending.is_empty() {
+        return;
+    }
+    for idx in [0, 1] {
+        let of: Vec<(u32, u32, ID3D12Heap, u32)> =
+            pending.iter().filter(|p| p.0 == idx).map(|p| (p.1, p.2, p.3.clone(), p.4)).collect();
+        if let Some(made) = made_by(idx).filter(|_| !of.is_empty()) {
+            map_region(device, queue, made, of);
+        }
+    }
+}
+
+/// [`map_pending`] for one region's mappings.
+fn map_region(device: &ID3D12Device, queue: &ID3D12CommandQueue, made: &Made, mut pending: Vec<(u32, u32, ID3D12Heap, u32)>) {
+    let tiles = made.len.div_ceil(TILE);
+    // Checked, and the tiles' mapped bits set (each tile once).
+    pending.retain(|(first, count, _, offset)| {
+        let (first, count) = (*first as usize, *count as usize);
+        let fits = count != 0
+            && first + count <= tiles
+            && first / WINDOW_TILES == (first + count - 1) / WINDOW_TILES
+            && *offset as usize + count <= CHUNK_TILES as usize;
+        if !fits {
+            tracing::error!(first, count, offset, tiles, "arena mirror: a tile mapping out of range left out");
+            return false;
+        }
+        let twice = (first..first + count)
+            .filter(|&tile| made.mapped[tile / 64].fetch_or(1 << (tile % 64), SeqCst) & (1 << (tile % 64)) != 0)
+            .count();
+        if twice != 0 {
+            tracing::error!(first, count, twice, "arena mirror: tiles given out to be mapped again left out");
+            return false;
+        }
+        true
+    });
+    // By window, then heap, then place: runs next to each other joined.
+    pending.sort_by_key(|(first, _, heap, offset)| (*first as usize / WINDOW_TILES, heap.as_raw() as usize, *offset));
+    let mut joined: Vec<(u32, u32, ID3D12Heap, u32)> = Vec::with_capacity(pending.len());
+    for (first, count, heap, offset) in pending {
+        if let Some(last) = joined.last_mut()
+            && last.2.as_raw() == heap.as_raw()
+            && last.0 + last.1 == first
+            && last.3 + last.1 == offset
+            && first as usize / WINDOW_TILES == last.0 as usize / WINDOW_TILES
+        {
+            last.1 += count;
+            continue;
+        }
+        joined.push((first, count, heap, offset));
+    }
+    let mut calls = 0u64;
+    let mut i = 0;
+    while i < joined.len() {
+        let w = joined[i].0 as usize / WINDOW_TILES;
+        let heap = joined[i].2.clone();
+        let mut end = i + 1;
+        while end < joined.len() && end - i < REGIONS && joined[end].0 as usize / WINDOW_TILES == w && joined[end].2.as_raw() == heap.as_raw() {
+            end += 1;
+        }
+        let group = &joined[i..end];
+        i = end;
+        let Some(window) = made.window(w) else {
+            tracing::error!(window = w, "arena mirror: tiles given out in a window without a buffer left out");
+            continue;
+        };
+        let coordinates: Vec<D3D12_TILED_RESOURCE_COORDINATE> = group
+            .iter()
+            .map(|g| D3D12_TILED_RESOURCE_COORDINATE { X: g.0 % WINDOW_TILES as u32, Y: 0, Z: 0, Subresource: 0 })
+            .collect();
+        let regions: Vec<D3D12_TILE_REGION_SIZE> =
+            group.iter().map(|g| D3D12_TILE_REGION_SIZE { NumTiles: g.1, UseBox: false.into(), Width: g.1, Height: 1, Depth: 1 }).collect();
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; group.len()];
+        let offsets: Vec<u32> = group.iter().map(|g| g.3).collect();
+        let counts: Vec<u32> = group.iter().map(|g| g.1).collect();
+        let n = group.len() as u32;
+        // SAFETY: `n` regions and `n` ranges of the same sizes, inside the
+        // window's buffer and the heap (checked above); the submitting
+        // thread, which alone sends to the queue here.
+        unsafe {
+            queue.UpdateTileMappings(
+                &window.buffer,
+                n,
+                Some(coordinates.as_ptr()),
+                Some(regions.as_ptr()),
+                &heap,
+                n,
+                Some(flags.as_ptr()),
+                Some(offsets.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        calls += 1;
+    }
+    COUNTS[MAPPINGS].fetch_add(calls, Relaxed);
+    // SAFETY: a plain query of the device.
+    if let Err(e) = unsafe { device.GetDeviceRemovedReason() } {
+        let last = joined.last().map(|g| (g.0, g.1, g.3));
+        tracing::error!(
+            %e,
+            calls,
+            regions = joined.len(),
+            last = ?last,
+            "arena mirror: the device is removed right after UpdateTileMappings of its tiles"
+        );
+    }
+}
+
+/// Whether `[at, at + len)` touches the arena with the mirror on (for the
+/// count of notices textures go by, `crate::cardpool`'s `card_written`).
+pub(crate) fn counts(at: u64, len: u64) -> bool {
+    on() && super::part(at as usize, len as usize).is_some() || in_pool(at as usize)
+}
+
+/// Title memory `[start, start + len)` over the mirror, if it lies in the
+/// arena and the mirror is on: its tiles are given memory and the range is
+/// to be sent whole. `None`: not in the arena, or refused (counted; made as
+/// before).
+fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
+    if len == 0 {
+        return None;
+    }
+    let (start, len) = (start as usize, len as usize);
+    let touches = |lo: usize, hi: usize| start < hi && start.saturating_add(len) > lo;
+    let arena = if on() { super::range().filter(|&(lo, hi)| touches(lo, hi)) } else { None };
+    let pool = POOL.get().and_then(Option::as_ref).filter(|m| touches(m.at, m.at + m.len));
+    let (lo, hi) = match (arena, pool) {
+        (Some(r), _) => r,
+        (None, Some(m)) => (m.at, m.at + m.len),
+        (None, None) => return None,
+    };
+    if start < lo || start + len > hi {
+        refused(Refused::Edge);
+        return None;
+    }
+    if (start - lo) / WINDOW != (start + len - 1 - lo) / WINDOW {
+        refused(Refused::AcrossWindows);
+        return None;
+    }
+    let Some(made) = (if arena.is_some() { made() } else { pool }) else {
+        refused(Refused::NoMirror);
+        return None;
+    };
+    // The pool: not over memory shaders write, nor while the census is taken.
+    if made.idx == 1 && (census_path().is_some() || meets(written_list(), start - made.at, start + len - made.at)) {
+        refused(Refused::Written);
+        return None;
+    }
+    let Some(window) = made.window((start - lo) / WINDOW) else {
+        refused(Refused::NoMirror);
+        return None;
+    };
+    let heap = match commit(made, start, len) {
+        Ok(heap) => heap,
+        Err(why) => {
+            refused(why);
+            return None;
+        }
+    };
+    // After the tiles have memory: a notice from here on is kept. (In the
+    // pool not over what shaders wrote: the mirror has it, newer.)
+    if made.idx == 1 {
+        mark_cpu(made, start, len);
+    } else {
+        mark(made, start, len);
+    }
+    if stats_on() {
+        insert(&mut USED.lock().unwrap_or_else(|e| e.into_inner()), start, start + len);
+    }
+    let offset = ((start - made.at) % WINDOW) as u64;
+    Some((window, offset, heap))
+}
+
+/// A buffer or view over title memory `[start, start + len)` in the arena:
+/// placed over the mirror (`crate::shadow`'s `Shadow::placed`).
+pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
+    let (window, bias, heap) = take(start, len)?;
+    COUNTS[BUFFERS].fetch_add(1, Relaxed);
+    Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None })
+}
+
+/// A texture's memory `[start, start + len)` in the arena: the card's
+/// address of it in the mirror, for its detiling there.
+pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
+    let (window, offset, _) = take(start, len)?;
+    COUNTS[TEXTURES].fetch_add(1, Relaxed);
+    Some(window.gpu + offset)
+}
+
+/// A texture of the mirror's was detiled anew ([`texture`]).
+pub(crate) fn detiled() {
+    COUNTS[DETILED].fetch_add(1, Relaxed);
+}
+
+/// Whether `[start, start + len)` lies in the mirror (made, in the arena).
+pub(crate) fn holds(start: u64, len: u64) -> bool {
+    [0, 1].into_iter().filter_map(made_by).filter(|m| m.idx == 1 || on()).any(|m| start as usize >= m.at && (start + len) as usize <= m.at + m.len)
+}
+
+/// Adds `[from, to)` to the ranges of `set` (apart and not touching).
+fn insert(set: &mut BTreeMap<usize, usize>, mut from: usize, mut to: usize) {
+    if from >= to {
+        return;
+    }
+    // The ranges that touch it are taken out and joined into it.
+    let touching: Vec<(usize, usize)> = set.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&a, &b)| (a, b)).collect();
+    for (a, b) in touching {
+        set.remove(&a);
+        from = from.min(a);
+        to = to.max(b);
+    }
+    set.insert(from, to);
+}
+
+/// Whether `[from, to)` meets a range of `set`.
+fn meets(set: &BTreeMap<usize, usize>, from: usize, to: usize) -> bool {
+    set.range(..to).next_back().is_some_and(|(_, &end)| end > from)
+}
+
+/// `[at, at + len)` is to be sent: what of it lies in committed tiles.
+fn mark(made: &Made, at: usize, len: usize) {
+    let (from, to) = (at.max(made.at), (at + len).min(made.at + made.len));
+    if from >= to {
+        return;
+    }
+    let runs = made.committed_runs((from - made.at) / TILE, (to - made.at).div_ceil(TILE));
+    if runs.is_empty() {
+        return;
+    }
+    let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    for (a, b) in runs {
+        let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
+        insert(&mut dirty, a, b);
+    }
+}
+
+/// A writer wrote `[at, at + len)` (`crate::arena`'s `wrote`, every channel;
+/// before the count textures go by is raised): what of it is mirrored is to
+/// be sent. What lies in tiles with no memory yet is not kept: those tiles'
+/// range is sent whole when they get it.
+pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for made in [0, 1].into_iter().filter_map(made_by) {
+        mark(made, at, len);
+    }
+}
+
+/// The arena's 64 KiB `blocks` were noted written by `crate::watch` (due:
+/// a view of their page outside the arena may have been written, the
+/// title's stores through its CPU or pool view): to be sent, and counted for
+/// the textures over them.
+pub(crate) fn due(blocks: &[usize]) {
+    if blocks.is_empty() || !on() {
+        return;
+    }
+    const BLOCK: usize = crate::watch::PAGE;
+    let made = MADE.get().and_then(Option::as_ref);
+    for &block in blocks {
+        if let Some(made) = made {
+            mark(made, block * BLOCK, BLOCK);
+        }
+        crate::cardpool::card_written((block * BLOCK) as u64, BLOCK as u64);
+    }
+    if !stats_on() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut read, mut committed, mut rest) = (0u64, 0u64, 0u64);
+    for &block in blocks {
+        for page in (block * BLOCK..(block + 1) * BLOCK).step_by(PAGE) {
+            if meets(&used, page, page + PAGE) {
+                read += 1;
+            } else if made.is_some_and(|m| page >= m.at && m.is_committed((page - m.at) / TILE)) {
+                committed += 1;
+            } else {
+                rest += 1;
+            }
+        }
+    }
+    drop(used);
+    for (count, n) in DUE.iter().zip([blocks.len() as u64, read, committed, rest]) {
+        count.fetch_add(n, Relaxed);
+    }
+}
+
+/// At a submission, first: the title's other views of the mirrored blocks
+/// are covered, and the due blocks among them noted (`crate::watch`'s
+/// `arena_sweep`, which tells [`due`]). Nothing asks the write watch about
+/// the mirror's ranges any more, so this is where their due blocks come
+/// from. With `VICTORY_ARENA_COVER_STATS=1` the whole arena.
+pub(crate) fn sweep() {
+    sweep_pool();
+    let Some(made) = MADE.get().and_then(Option::as_ref).filter(|_| on()) else {
+        return;
+    };
+    if stats_on() {
+        crate::watch::arena_sweep(made.at, made.at + made.len);
+        return;
+    }
+    for (a, b) in made.committed_runs(0, made.len.div_ceil(TILE)) {
+        crate::watch::arena_sweep(made.at + a * TILE, made.at + b * TILE);
+    }
+}
+
+/// The pool's part of [`sweep`]: what the write watch's journal has of the
+/// pool's mirrored tiles since its last look is to be sent, a page at a
+/// time. Asked with the tiles' runs (the kernel then, and the journal).
+fn sweep_pool() {
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    // What the submission's one asking found (its copies over the mirror are
+    // asked with it): the write watch's pages (of 64 KiB, by number) written
+    // since they were last sent. (Its sent mark is the one of the page's
+    // first 4 KiB in the pool.)
+    const BLOCK: usize = crate::watch::PAGE;
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    if let Some((now, written)) = crate::watch::ahead_written(made.at, made.at + made.len) {
+        made.asked.store(now, SeqCst);
+        for (block, w) in written {
+            let (from, to) = ((block * BLOCK).max(made.at), (block * BLOCK + BLOCK).min(made.at + made.len));
+            if from >= to {
+                continue;
+            }
+            let Some(sent) = made.sent.get((from - made.at) / 4096) else {
+                continue;
+            };
+            if w > sent.load(Relaxed) {
+                sent.store(w, Relaxed);
+                blocks.push((from, to));
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let clobbered: usize = blocks.iter().filter(|&&(a, b)| meets(&gpu, a, b)).map(|(a, b)| b - a).sum();
+        drop(gpu);
+        COUNTS[CLOBBERED].fetch_add(clobbered as u64, Relaxed);
+        COUNTS[SWEPT].fetch_add(blocks.iter().map(|(a, b)| (b - a) as u64).sum(), Relaxed);
+        for (from, to) in blocks {
+            mark_cpu(made, from, to - from);
+        }
+    }
+    COUNTS[SWEEP_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// What shaders may write in the pool's mirror, as declared (for [`line`]).
+static GPU_WRITTEN: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// Shaders of a submission may write `[at, at + len)` of title memory over a
+/// copy in place (`crate::shadow`'s `gpu_writes`, `shader_writes`): in the
+/// pool's mirror, counted, and kept to count what sends carry over it. (It
+/// stays in the mirror, nothing lands.)
+pub(crate) fn shader_wrote(at: u64, len: u64) {
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (at, len) = (at as usize, len as usize);
+    if at >= made.at + made.len || at + len <= made.at {
+        return;
+    }
+    COUNTS[SHADER_BYTES].fetch_add(len as u64, Relaxed);
+    insert(&mut GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), at, at + len);
+}
+
+/// What shaders wrote in the pool's mirror goes back to title memory
+/// (`VICTORY_POOL_MIRROR`): a small copy-back of its own, not the copies'.
+///
+/// At each submission that declares shader writes over the mirror
+/// (`crate::host`'s `arena_uploads::pool_back`, on the submitting thread),
+/// those ranges (widened to 256 bytes) are copied by the card, in its own
+/// memory, out of the mirror before the submission's lists. After them a
+/// pass of ours compares the mirror with that copy, 256 bytes a group, and
+/// writes only the blocks that differ, with a bit per dword that differs,
+/// packed into memory the CPU reads. Once the flight has run (the relay's
+/// landing, [`land_backs`], before the title is told) the dwords those bits
+/// name go into title memory: what the title's CPU wrote beside them stays.
+/// Only what changed crosses the bus, nothing is compared on the CPU, and
+/// the submitting thread only records two lists.
+///
+/// What shaders were ever declared to write ([`GPU_WRITTEN`]) is the card's:
+/// the title's stores found by the write watch are sent up around it
+/// ([`mark_cpu`]), so the landing's own stores (or the title's stale bytes)
+/// never go over what a later flight wrote in the mirror.
+struct Back {
+    number: u64,
+    /// The submission's buffers (given back when dropped, once landed).
+    _keep: Box<dyn Send>,
+    /// The packed blocks' mapping, and how many fit.
+    data: usize,
+    cap: u32,
+    /// Title address, bytes, offset in the copy (by offset).
+    items: Vec<(usize, usize, usize)>,
+}
+
+static BACKS: Mutex<Vec<Back>> = Mutex::new(Vec::new());
+
+/// The bytes the pass compares a group and lands a record: a block.
+pub(crate) const BACK_BLOCK: usize = 256;
+
+/// The ranges (title address, end) the submission being prepared declares
+/// shaders write over the pool's mirror: noted by its steps, taken when its
+/// reads are recorded (one submission is prepared at a time).
+static POOL_WRITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// A step of the submission being prepared declares shaders write `[at, at +
+/// len)` over the pool's mirror.
+pub(crate) fn pool_wrote(at: usize, len: usize) {
+    TRACE[0].fetch_add(1, Relaxed);
+    POOL_WRITES.lock().unwrap_or_else(|e| e.into_inner()).push((at, at + len));
+}
+
+/// Steps the submissions noted ([`pool_wrote`]), and declarations made over
+/// the pool's mirror ([`pool_declared`]): for the frame line.
+static TRACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy over the pool's mirror declared a shader write as a step.
+pub(crate) fn pool_declared(at: u64) {
+    if in_pool(at as usize) {
+        TRACE[1].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`pool_wrote`]'s ranges, taken.
+pub(crate) fn take_pool_writes() -> Vec<(usize, usize)> {
+    std::mem::take(&mut *POOL_WRITES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The ranges `ranges` (title address, end) shaders of a submission may
+/// write in the pool's mirror, widened to [`BACK_BLOCK`], merged and cut at
+/// the windows' edges: title address, bytes, the window's buffer, the offset
+/// in it, and its card address there.
+pub(crate) fn back_plan(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize, ID3D12Resource, u64, u64)> {
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return Vec::new();
+    };
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        let (a, b) = (a.max(made.at), b.min(made.at + made.len));
+        if a >= b {
+            continue;
+        }
+        let a = made.at + (a - made.at) / BACK_BLOCK * BACK_BLOCK;
+        let b = (made.at + (b - made.at).div_ceil(BACK_BLOCK) * BACK_BLOCK).min(made.at + made.len);
+        match joined.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    let mut out = Vec::with_capacity(joined.len());
+    for (mut a, b) in joined {
+        while a < b {
+            let end = b.min(made.at + ((a - made.at) / WINDOW + 1) * WINDOW);
+            // (Only what lies in tiles with memory: the rest of a range no
+            // copy over the mirror holds.)
+            if let Some((window, offset)) = made.window_of(a)
+                && made.is_committed((a - made.at) / TILE)
+            {
+                out.push((a, end - a, window.buffer.clone(), offset, window.gpu + offset));
+            }
+            a = end;
+        }
+    }
+    out
+}
+
+/// Submission `number`'s copy and compare were recorded: kept until its
+/// flight lands. `items`: title address, bytes, offset in the copy.
+pub(crate) fn back_sent(number: u64, keep: Box<dyn Send>, data: usize, cap: u32, items: Vec<(usize, usize, usize)>) {
+    let bytes: usize = items.iter().map(|i| i.1).sum();
+    COUNTS[BACK_READ].fetch_add(bytes as u64, Relaxed);
+    let mut backs = BACKS.lock().unwrap_or_else(|e| e.into_inner());
+    // (Without the relay nothing lands them: the oldest go.)
+    if backs.len() >= 256 {
+        backs.remove(0);
+        COUNTS[BACK_LOST].fetch_add(1, Relaxed);
+    }
+    backs.push(Back { number, _keep: keep, data, cap, items });
+}
+
+/// The flights up to submission `upto` have run (the relay's landing, before
+/// the title is told): the dwords their shaders changed in the mirror go
+/// into title memory, oldest first.
+pub(crate) fn land_backs(upto: u64) {
+    if !pool_on() {
+        return;
+    }
+    land_backs_now(upto);
+    if verify_on() {
+        verify_land(upto);
+    }
+}
+
+fn land_backs_now(upto: u64) {
+    let taken: Vec<Back> = {
+        let mut backs = BACKS.lock().unwrap_or_else(|e| e.into_inner());
+        if backs.is_empty() {
+            return;
+        }
+        let (done, left): (Vec<Back>, Vec<Back>) = std::mem::take(&mut *backs).into_iter().partition(|b| b.number <= upto);
+        *backs = left;
+        done
+    };
+    if taken.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let safe = crate::safecopy::on();
+    let (mut put, mut over) = (0u64, 0u64);
+    const ENTRY: usize = 16 + BACK_BLOCK;
+    for back in &taken {
+        // SAFETY: the card is done writing the buffer (the flight ran); ours.
+        let count = unsafe { (back.data as *const u32).read_volatile() };
+        if count > back.cap {
+            over += u64::from(count - back.cap);
+        }
+        for e in 0..count.min(back.cap) as usize {
+            let entry = back.data + 16 + e * ENTRY;
+            // SAFETY: as above; the entry lies in the buffer (`cap` of them).
+            let (block, lo, hi) = unsafe {
+                let p = entry as *const u32;
+                (p.read_volatile() as usize, p.add(1).read_volatile(), p.add(2).read_volatile())
+            };
+            let off = block * BACK_BLOCK;
+            let i = back.items.partition_point(|it| it.2 <= off);
+            let Some(&(title, len, at)) = i.checked_sub(1).and_then(|i| back.items.get(i)) else {
+                continue;
+            };
+            if off - at >= len {
+                continue;
+            }
+            let base = title + (off - at);
+            let mut bits = u64::from(lo) | u64::from(hi) << 32;
+            while bits != 0 {
+                let d = bits.trailing_zeros() as usize;
+                let run = (!(bits >> d)).trailing_zeros() as usize;
+                let run = run.min(64 - d);
+                let (src, dst) = ((entry + 16 + d * 4) as *const u8, (base + d * 4) as *mut u8);
+                if safe {
+                    // SAFETY: the source lies in our buffer; title memory is
+                    // written through the guarded copy.
+                    if unsafe { crate::safecopy::copy(dst, src, run * 4) } {
+                        put += run as u64 * 4;
+                    }
+                } else {
+                    // SAFETY: as above; title memory committed (a copy over
+                    // the mirror holds it).
+                    unsafe { std::ptr::copy_nonoverlapping(src, dst, run * 4) };
+                    put += run as u64 * 4;
+                }
+                bits &= if d + run >= 64 { 0 } else { !0u64 << (d + run) };
+            }
+        }
+    }
+    if over > 0 {
+        COUNTS[BACK_LOST].fetch_add(over, Relaxed);
+    }
+    COUNTS[BACK_PUT].fetch_add(put, Relaxed);
+    COUNTS[BACK_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    drop(taken);
+}
+
+/// `VICTORY_POOL_VERIFY=1` (off by default): every 2 s a slice of the pool's
+/// mirror (128 MiB of its tiles with memory, the next slice each time) is
+/// copied by the card after a submission's lists into memory the CPU reads,
+/// and once that flight has landed compared with title memory, a 4 KiB page
+/// at a time: the pages that differ, whether shaders were declared to write
+/// them, and which side moved since the last look at the page (the title's
+/// bytes, the mirror's, or both), logged.
+pub(crate) fn verify_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    pool_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_VERIFY").is_some_and(|v| v == "1"))
+}
+
+/// The bytes a look copies.
+pub(crate) const VERIFY_BYTES: usize = 128 << 20;
+
+struct Verify {
+    number: u64,
+    data: usize,
+    /// Title address, bytes, offset in the buffer.
+    runs: Vec<(usize, usize, usize)>,
+}
+
+// SAFETY: `data` is the mapping of a buffer kept alive by the caller.
+unsafe impl Send for Verify {}
+
+static VERIFY: Mutex<(Option<Verify>, usize, Option<std::time::Instant>)> = Mutex::new((None, 0, None));
+
+/// The pages' hashes at the last look: title, mirror.
+static VERIFY_SEEN: Mutex<BTreeMap<usize, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Whether a look is due now (none in the air, 2 s since the last): then
+/// the slice to copy, cut at windows' edges: title address, bytes, window,
+/// offset in it.
+pub(crate) fn verify_due() -> Option<Vec<(usize, usize, ID3D12Resource, u64)>> {
+    if !verify_on() {
+        return None;
+    }
+    let made = POOL.get().and_then(Option::as_ref)?;
+    let mut v = VERIFY.lock().unwrap_or_else(|e| e.into_inner());
+    if v.0.is_some() || v.2.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+        return None;
+    }
+    let tiles = made.len.div_ceil(TILE);
+    let all = made.committed_runs(0, tiles);
+    if all.is_empty() {
+        return None;
+    }
+    // From the cursor (a tile number) on, wrapping once.
+    let cursor = v.1 % tiles;
+    let mut order: Vec<(usize, usize)> = all.iter().filter(|r| r.1 > cursor).map(|&(a, b)| (a.max(cursor), b)).collect();
+    order.extend(all.iter().filter(|r| r.0 < cursor).map(|&(a, b)| (a, b.min(cursor))));
+    let mut left = VERIFY_BYTES / TILE;
+    let mut out = Vec::new();
+    let mut next = cursor;
+    for (a, b) in order {
+        if left == 0 {
+            break;
+        }
+        let b = b.min(a + left);
+        left -= b - a;
+        next = b;
+        let (mut at, end) = (made.at + a * TILE, (made.at + b * TILE).min(made.at + made.len));
+        while at < end {
+            let stop = end.min(made.at + ((at - made.at) / WINDOW + 1) * WINDOW);
+            if let Some((window, offset)) = made.window_of(at) {
+                out.push((at, stop - at, window.buffer.clone(), offset));
+            }
+            at = stop;
+        }
+    }
+    v.1 = next;
+    v.2 = Some(std::time::Instant::now());
+    Some(out)
+}
+
+/// The look's copies were recorded for submission `number` into `data`.
+pub(crate) fn verify_sent(number: u64, data: usize, runs: Vec<(usize, usize, usize)>) {
+    VERIFY.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(Verify { number, data, runs });
+}
+
+/// No look went out after all.
+pub(crate) fn verify_dropped() {
+    VERIFY.lock().unwrap_or_else(|e| e.into_inner()).2 = None;
+}
+
+fn hash_page(p: *const u8) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for i in 0..512 {
+        // SAFETY: the caller's page, 4 KiB.
+        let w = unsafe { (p as *const u64).add(i).read_unaligned() };
+        h = (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(17);
+    }
+    h
+}
+
+/// Submission `upto` has landed: the look of it, if any, compared.
+fn verify_land(upto: u64) {
+    let taken = {
+        let mut v = VERIFY.lock().unwrap_or_else(|e| e.into_inner());
+        if v.0.as_ref().is_none_or(|l| l.number > upto) {
+            return;
+        }
+        v.0.take()
+    };
+    let Some(look) = taken else {
+        return;
+    };
+    const PAGE: usize = 4096;
+    let started = std::time::Instant::now();
+    let safe = crate::safecopy::on();
+    let mut title_page = vec![0u8; PAGE];
+    let (mut pages, mut differ, mut dwords, mut declared) = (0usize, 0usize, 0usize, 0usize);
+    // Of the pages that differ now and were looked at before: the title's
+    // moved only, the mirror's only, both, neither.
+    let mut moved = [0usize; 4];
+    let mut worst: Vec<(usize, usize)> = Vec::new();
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut seen = VERIFY_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let base = POOL.get().and_then(Option::as_ref).map_or(0, |m| m.at);
+    for &(title, len, off) in &look.runs {
+        for p in 0..len / PAGE {
+            let at = title + p * PAGE;
+            let mirror = (look.data + off + p * PAGE) as *const u8;
+            let ok = if safe {
+                // SAFETY: title memory through the guarded copy.
+                unsafe { crate::safecopy::copy(title_page.as_mut_ptr(), at as *const u8, PAGE) }
+            } else {
+                // SAFETY: title memory committed under the mirror's tiles.
+                unsafe { std::ptr::copy_nonoverlapping(at as *const u8, title_page.as_mut_ptr(), PAGE) };
+                true
+            };
+            if !ok {
+                continue;
+            }
+            pages += 1;
+            let mut d = 0;
+            for i in 0..PAGE / 4 {
+                // SAFETY: both pages, 4 KiB.
+                let (a, b) = unsafe { ((title_page.as_ptr() as *const u32).add(i).read_unaligned(), (mirror as *const u32).add(i).read_volatile()) };
+                d += usize::from(a != b);
+            }
+            let hashes = (hash_page(title_page.as_ptr()), hash_page(mirror));
+            let before = seen.insert(at, hashes);
+            if d == 0 {
+                continue;
+            }
+            differ += 1;
+            dwords += d;
+            if meets(&gpu, at, at + PAGE) {
+                declared += 1;
+            }
+            if let Some((t, m)) = before {
+                moved[match (t != hashes.0, m != hashes.1) {
+                    (true, false) => 0,
+                    (false, true) => 1,
+                    (true, true) => 2,
+                    (false, false) => 3,
+                }] += 1;
+            }
+            match worst.last_mut() {
+                Some(last) if last.0 + last.1 == at - base => last.1 += PAGE,
+                _ => worst.push((at - base, PAGE)),
+            }
+        }
+    }
+    drop(seen);
+    worst.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    worst.truncate(12);
+    let worst: Vec<String> = worst
+        .iter()
+        .map(|(o, l)| format!("{o:#x}+{l:#x}{}", if meets(&gpu, base + o, base + o + l) { " gpu" } else { "" }))
+        .collect();
+    tracing::info!(
+        "pool verify (VICTORY_POOL_VERIFY): {} pages looked at after submission {}, {} differ from title memory ({} dwords), {} of them where shaders \
+         were declared to write; of those looked at before: title moved {}, mirror moved {}, both {}, neither {}; {:.1} ms; largest (pool offset+bytes): {}",
+        pages,
+        look.number,
+        differ,
+        dwords,
+        declared,
+        moved[0],
+        moved[1],
+        moved[2],
+        moved[3],
+        started.elapsed().as_secs_f64() * 1e3,
+        worst.join(" ")
+    );
+}
+
+/// `[at, at + len)` of the pool is to be sent, but for what shaders were ever
+/// declared to write there (the card's: see [`land_backs`]).
+fn mark_cpu(made: &Made, at: usize, len: usize) {
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at + len;
+    let mut from = at;
+    let over: Vec<(usize, usize)> = gpu.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a, b)).collect();
+    drop(gpu);
+    for (a, b) in over.into_iter().rev() {
+        if a > from {
+            mark(made, from, a - from);
+        }
+        from = from.max(b);
+    }
+    if from < end {
+        mark(made, from, end - from);
+    }
+}
+
+/// The ranges to send, taken (cut at the windows' edges): title address,
+/// bytes, the window's buffer and the offset in it.
+pub(crate) fn take_dirty() -> Vec<(usize, usize, ID3D12Resource, u64)> {
+    if !on() && !pool_on() {
+        return Vec::new();
+    }
+    let taken = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut out = Vec::with_capacity(taken.len());
+    for (mut a, b) in taken {
+        let Some(made) = region_of(a) else {
+            continue;
+        };
+        let b = b.min(made.at + made.len);
+        while a < b {
+            let end = b.min(made.at + ((a - made.at) / WINDOW + 1) * WINDOW);
+            match made.window_of(a) {
+                Some((window, offset)) => out.push((a, end - a, window.buffer.clone(), offset)),
+                // (Marked only in committed tiles, whose window is made first.)
+                None => tracing::error!(at = format_args!("{a:#x}"), "arena mirror: a range to send in a window without a buffer dropped"),
+            }
+            a = end;
+        }
+    }
+    out
+}
+
+/// Ranges `(at, len)` a submission could not send ([`Refused::NoUpload`]):
+/// to be sent at the next.
+pub(crate) fn again(ranges: &[(usize, usize)]) {
+    refused(Refused::NoUpload);
+    let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    for &(at, len) in ranges {
+        insert(&mut dirty, at, at + len);
+    }
+}
+
+/// A submission sent `ranges` ranges, `bytes` bytes, read in `us`.
+pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
+    COUNTS[SENT].fetch_add(ranges, Relaxed);
+    COUNTS[SENT_BYTES].fetch_add(bytes, Relaxed);
+    COUNTS[SENT_US].fetch_add(us, Relaxed);
+    COUNTS[SUBMISSIONS].fetch_add(1, Relaxed);
+}
+
+/// The frame line.
+pub(crate) fn line(frames: f64) {
+    if !asked() && !pool_on() {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept] =
+        std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    census_write();
+    if pool_on() {
+        tracing::info!(
+            "pool mirror (VICTORY_POOL_MIRROR): a frame, {:.2} ms looking at the write watch, {:.2} MB found written by the title's CPU; shaders declared to write {:.2} MB in it; \
+             {:.2} MB of pages the title's CPU wrote sent over such bytes; landed back: {:.2} MB read out of it twice, {:.3} MB put into title memory, \
+             {:.2} ms on the landing thread, {:.1} submissions or blocks dropped unlanded; steps declared {:.1}, noted {:.1};              textures read from title memory over bytes shaders write in the mirror: {:.1} refreshes, {:.2} MB",
+            per(sweep_us) / 1e3,
+            per(swept) / 1e6,
+            per(shader) / 1e6,
+            per(clobbered) / 1e6,
+            per(back_read) / 1e6,
+            per(back_put) / 1e6,
+            per(back_us) / 1e3,
+            per(back_lost),
+            per(TRACE[1].swap(0, Relaxed)),
+            per(TRACE[0].swap(0, Relaxed)),
+            per(tex_gpu),
+            per(tex_gpu_bytes) / 1e6,
+        );
+    }
+    let refusals: Vec<String> =
+        REFUSED_NAMES.iter().zip(&REFUSALS).filter_map(|(name, n)| Some(n.swap(0, Relaxed)).filter(|&n| n != 0).map(|n| format!("{name} {:.1}", per(n)))).collect();
+    let windows = WINDOWS.load(Relaxed);
+    let committed_mb = (HEAPS.lock().unwrap_or_else(|e| e.into_inner()).tiles * TILE as u64) as f64 / f64::from(1 << 20);
+    tracing::info!(
+        "mirror (arena VICTORY_ARENA_MIRROR, pool VICTORY_POOL_MIRROR): {committed_mb:.0} MB of tiles in {windows} reserved windows; a frame: {:.1} ranges sent ({:.2} MB, {:.2} ms reading, \
+         {:.1} submissions), {:.1} buffers/views and {:.1} textures made over it, {:.1} textures detiled from it, {:.1} tile mappings; refused a frame: [{}]",
+        per(sent),
+        per(bytes) / 1e6,
+        per(us) / 1e3,
+        per(submissions),
+        per(buffers),
+        per(textures),
+        per(detiled),
+        per(mappings),
+        refusals.join(", "),
+    );
+    if stats_on() {
+        let [blocks, read, committed, rest] = std::array::from_fn(|i| DUE[i].swap(0, Relaxed));
+        tracing::info!(
+            "arena cover (VICTORY_ARENA_COVER_STATS=1): a frame, {:.1} due blocks ({:.2} MB) from the title's writes through its other views; \
+             of their 4 KiB pages {:.1} in ranges the card reads over the mirror, {:.1} in its tiles outside those, {:.1} elsewhere",
+            per(blocks),
+            per(blocks) * crate::watch::PAGE as f64 / 1e6,
+            per(read),
+            per(committed),
+            per(rest),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_join_when_they_touch_or_overlap() {
+        let mut set = BTreeMap::new();
+        insert(&mut set, 100, 200);
+        insert(&mut set, 300, 400);
+        assert_eq!(set.len(), 2);
+        insert(&mut set, 200, 250);
+        assert_eq!(set.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(100, 250), (300, 400)]);
+        insert(&mut set, 50, 350);
+        assert_eq!(set.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(50, 400)]);
+        insert(&mut set, 10, 10);
+        assert_eq!(set.len(), 1);
+        assert!(meets(&set, 399, 500));
+        assert!(!meets(&set, 400, 500));
+        assert!(!meets(&set, 0, 50));
+    }
+
+    #[test]
+    fn committed_tiles_come_as_runs() {
+        let made_bits: Box<[AtomicU64]> = (0..3).map(|_| AtomicU64::new(0)).collect();
+        for tile in [1usize, 2, 3, 63, 64, 65, 130] {
+            made_bits[tile / 64].fetch_or(1 << (tile % 64), SeqCst);
+        }
+        assert_eq!(runs(&made_bits, 0, 192), [(1, 4), (63, 66), (130, 131)]);
+        assert_eq!(runs(&made_bits, 2, 64), [(2, 4), (63, 64)]);
+        made_bits[1].store(u64::MAX, SeqCst);
+        assert_eq!(runs(&made_bits, 0, 192), [(1, 4), (63, 128), (130, 131)]);
+        assert_eq!(runs(&made_bits, 64, 100), [(64, 100)]);
+    }
+}
