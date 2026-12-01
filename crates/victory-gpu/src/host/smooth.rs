@@ -42,12 +42,12 @@
 //! statistics are read the same way either way; the gaps are what a pause is
 //! judged by, and those stay ours.
 //!
-//! On by default in diagnostics builds (`VICTORY_SMOOTHNESS=0`: off), where
-//! the benchmark runs, and in release builds only with `VICTORY_SMOOTHNESS=1`:
-//! a stamp, a push and two DXGI queries per present (some 5-20 us, measured
-//! by nothing finer than the queries' own documentation: they are a kernel
-//! thunk each), and a line a second. A release build players run is not
-//! given even that unasked.
+//! Asked for in every build (`VICTORY_SMOOTHNESS=1`): a stamp, a push and two
+//! DXGI queries per present (some 5-20 us, measured by nothing finer than the
+//! queries' own documentation: they are a kernel thunk each), and a line a
+//! second. (Upstream turns it on by default in diagnostics builds; SandBar's
+//! players run diagnostics builds, and its new measurements stay off unless
+//! asked for.)
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -66,14 +66,7 @@ const EVENTS: usize = 10;
 
 /// Whether presents are stamped (see the module's notes).
 pub(super) fn on() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        crate::toggled!("VICTORY_SMOOTHNESS")
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        crate::asked_for!("VICTORY_SMOOTHNESS")
-    }
+    crate::asked_for!("VICTORY_SMOOTHNESS")
 }
 
 /// What `GetFrameStatistics` said after a present.

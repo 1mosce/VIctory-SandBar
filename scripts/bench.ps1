@@ -24,7 +24,7 @@ length in tenths of a millisecond, written by diagnostics builds only.
 
 Smoothness and flicker, for what frame times do not show (a run with a good
 median and p99 can still stop for 300 ms twice a minute, or show a wrong
-frame on time). Diagnostics builds write a `smoothness:` line a second
+frame on time). With VICTORY_SMOOTHNESS=1 (-Switches) a `smoothness:` line a second is written
 (host/smooth.rs: every present we issue stamped, gaps over 150 ms counted as
 pauses, over 50 ms and twice the running median as hitches, the mean
 frame-to-frame change, and DXGI's own statistics of when frames reached the
@@ -666,7 +666,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 (Format-Number $_.s) + ': ' + (Format-Number $_.ms) + ' (' + $_.kind + ')' }) -join ', '))
         }
     } else {
-        $md.Add('- smoothness: - (no smoothness lines; diagnostics builds write them unless VICTORY_SMOOTHNESS=0)')
+        $md.Add('- smoothness: - (no smoothness lines; they are written with VICTORY_SMOOTHNESS=1)')
     }
     if ($flicker) {
         $md.Add('- flicker: ' + (Format-Number $flicker.flicker_per_min) + ' A-B-A events a minute, ' +
