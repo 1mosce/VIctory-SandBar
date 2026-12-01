@@ -988,7 +988,7 @@ fn timers(base: usize, size: usize) {
 /// that reads as a crash). Here a stall that recovers (a long shader build or stream-in on a slow
 /// PC) is not a hang, and every run on an RTX 5060 Laptop that ended at `+0x23cf683` had stood 30 s
 /// with its frames stopped first. Bit 0 of the byte at `+0x71b6340` is the watchdog's quit flag:
-/// set, its thread leaves before it counts (found in trustno1-coder/VIctory-NVIDIA#1428). Set here
+/// set, its thread leaves before it counts (found in an earlier fork's issue #1428). Set here
 /// only for the image this was read from: the trap must be where it was found. Set again every
 /// half second, as the title may clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the
 /// title's watchdog is left alone.

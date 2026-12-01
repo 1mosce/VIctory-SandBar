@@ -281,7 +281,7 @@ fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
 /// `MiFindEmptyAddressRange`) holding the process's address-space lock; the
 /// graphics kernel's memory manager (`dxgmms2`), waiting for that lock under
 /// its own, held up every program's GPU allocations behind it, and the PC
-/// needed its power button (a kernel dump, trustno1-coder/VIctory-NVIDIA#3765,
+/// needed its power button (a kernel dump, an earlier fork's issue #3765,
 /// also #2737). A walk of the regions (`VirtualQueryEx`, a few hundred) holds
 /// no lock that long, and an address given to the system is not searched for:
 /// with it, the same saved library started twice on the reporter's PC.

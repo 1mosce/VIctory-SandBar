@@ -5988,7 +5988,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // beard into a new 256x256 BC7 texture, and the face samples it through
     // such a view: the face showed zeros (no beard, no make-up) or another
     // texture's bytes, a different face in every launch (ScarlettPort,
-    // 2026-11-27; VIctory-NVIDIA, the boat man's beard, 2026-11-28).
+    // 2026-11-27; an earlier fork, the boat man's beard, 2026-11-28).
     if placed_copied()
         && let Some(written) = crate::texture::host_written_like(address, desc)
     {
