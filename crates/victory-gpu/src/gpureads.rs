@@ -114,6 +114,20 @@ fn run() {
 fn open() -> (Vec<u64>, Vec<usize>, Vec<(u64, u64, u64)>) {
     let blocks: Vec<(u64, (u64, u64))> =
         BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.iter().map(|(&k, &v)| (k, v)).collect()).unwrap_or_default();
+    let mut blocks = blocks;
+    // The card pools' card part too: placed in place, no copy of ours names
+    // its blocks, and it is what is asked about (whether anything reads it).
+    #[cfg(windows)]
+    if let Some((front, end)) = crate::cardpool::front() {
+        let known: std::collections::HashSet<u64> = blocks.iter().map(|b| b.0).collect();
+        let mut b = front / BLOCK;
+        while b * BLOCK < end {
+            if !known.contains(&b) {
+                blocks.push((b, (0, 0)));
+            }
+            b += 1;
+        }
+    }
     let mut by: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
     for (b, (up, back)) in blocks {
         by.entry(crate::copycount::alloc_of(b * BLOCK)).or_default().push((b, up, back));

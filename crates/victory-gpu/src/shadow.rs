@@ -6262,7 +6262,16 @@ impl Shadow {
             let card = crate::cardpool::in_front(address, len);
             #[cfg(not(windows))]
             let card = false;
-            if crate::inplace::land_level() > 0 || card {
+            // Over the pool's mirror its own copy-back lands what shaders
+            // write (`crate::arena::mirror`): not declared as a flight's
+            // write here, or every CPU step that reads those bytes waits for
+            // the flight (with VICTORY_LAND_IN_PLACE=2, ~1 s a frame of
+            // waits for buffer copies' sources in the pool, 2026-12-01).
+            #[cfg(windows)]
+            let mirrored = crate::arena::mirror::in_pool(address as usize);
+            #[cfg(not(windows))]
+            let mirrored = false;
+            if (crate::inplace::land_level() > 0 && !mirrored) || card {
                 let len = len.min(self.left(address));
                 if len != 0 {
                     self.written.store(true, Ordering::Relaxed);
@@ -9157,6 +9166,25 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     state.map.get(&key)?.shadow.clone()
 }
 
+/// The title buffers that overlap `[start, end)`: start, end, and of their
+/// host copy, if any: whether in place, whether with a card side. For
+/// `crate::cardpool`'s census.
+pub(crate) fn buffers_overlapping(start: u64, end: u64) -> Vec<(u64, u64, Option<(bool, bool)>)> {
+    let state = buffers_read();
+    state
+        .map
+        .iter()
+        .filter(|((s, _), e)| *s < end && e.end > start)
+        .map(|((s, _), e)| (*s, e.end, e.shadow.as_ref().map(|sh| (sh.in_place(), sh.card.is_some()))))
+        .collect()
+}
+
+/// For `crate::cardpool`'s census: start, length, window, in place, card
+/// side, parts.
+pub(crate) fn describe(shadow: &Shadow) -> (u64, u64, bool, bool, bool, usize) {
+    (shadow.start, shadow.len, shadow.window, shadow.place.is_some(), shadow.card.is_some(), shadow.parts.len())
+}
+
 /// All live host copies (title buffer shadows and loose windows) whose title
 /// address range overlaps `[address, address + len)`.
 pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {
@@ -9444,6 +9472,13 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
             entry.shadow = Some(Arc::new(shadow));
+            return BufferHit::Found(entry.shadow.clone());
+        }
+        // `VICTORY_INPLACE_VIEW_BIG`: big view memory in place, before any copy.
+        if let Some(placed) = crate::inplace::place_view_big(key.0, len, false) {
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            remember_placed(&shadow);
+            entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
         let admission = card_admission(size);
@@ -10032,6 +10067,12 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
     let card_late_blocked = card_late() > 0 && !windows_own();
+    // `VICTORY_INPLACE_VIEW_BIG`: big view memory in place, before any copy.
+    if let Some(placed) = crate::inplace::place_view_big(start, len, true) {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        remember_placed(&shadow);
+        return Some(shadow);
+    }
     let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
     // The windows the policy refuses a device-local side would stay in system memory: place them
     // over the title's own backing when it can be opened (`crate::inplace::place_fallback`).

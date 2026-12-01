@@ -451,6 +451,31 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Result<Placed, crat
     }
 }
 
+/// `VICTORY_INPLACE_VIEW_BIG=<MiB>` (off by default): a title buffer or
+/// window of at least that many MiB in the page pool's view memory is placed
+/// over the title's own memory (our view of its run of the section) before
+/// it would get a copy, on the card or not: shaders read the title's bytes,
+/// and its CPU stores need no finding and no copy. For the one big view the
+/// title rewrites each frame (27 MB at ~0x5b3f0000, ~26 MB a frame of
+/// refreshes, 2026-12-01). What cannot be opened (not one run of one
+/// section, over `VICTORY_INPLACE_MB`) is a copy as before.
+pub(crate) fn place_view_big(start: u64, len: u64, window: bool) -> Option<Placed> {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_VIEW_BIG").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    });
+    if min == 0 || len < min {
+        return None;
+    }
+    match place_view_checked(start, len, window) {
+        Ok(placed) => {
+            tracing::info!(start = format_args!("{start:#x}"), len, window, "VICTORY_INPLACE_VIEW_BIG: title memory in place, no copy");
+            Some(placed)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Which direct-placement paths a copy that was refused a device-local side may take, in order:
 /// the page pool's view memory (`VICTORY_INPLACE_VIEW`), then private memory
 /// (`VICTORY_INPLACE=3` and more, the fallback substitution). Pure, so the policy can be tested

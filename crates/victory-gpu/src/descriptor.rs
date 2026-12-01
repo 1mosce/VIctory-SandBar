@@ -588,6 +588,12 @@ pub(crate) fn round_mark() -> u64 {
     rounds.0 + 1
 }
 
+/// The placed shader-visible heaps of descriptors: start, end.
+#[cfg(windows)]
+pub(crate) fn shader_heaps() -> Vec<(u64, u64)> {
+    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|&(a, b, _)| (a, b)).collect()
+}
+
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]

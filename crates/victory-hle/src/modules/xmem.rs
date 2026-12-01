@@ -450,6 +450,18 @@ fn virtual_alloc_traced(
     // A try that loses a range to another thread's allocation is made
     // again, a few times.
     #[cfg(windows)]
+    if size == 185 << 20 {
+        tracing::info!(
+            base = format_args!("{base:p}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            placeholder = kind & MEM_RESERVE_PLACEHOLDER != 0,
+            pools = victory_gpu::cardpool::asked_for(),
+            "card pools: the title asks for a reservation of their size"
+        );
+    }
+    #[cfg(windows)]
     for _ in 0..3 {
         if !(base.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0) {
             break;

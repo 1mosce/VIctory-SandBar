@@ -2350,7 +2350,7 @@ impl Staging {
             {
                 self.pool_asked.store(asked, Relaxed);
                 if written {
-                    crate::arena::mirror::wrote(start, size);
+                    crate::arena::mirror::wrote_cpu(start, size);
                     crate::cardpool::card_written(start as u64, size as u64);
                 }
             }

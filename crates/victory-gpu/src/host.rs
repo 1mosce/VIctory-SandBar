@@ -14248,6 +14248,10 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(windows)]
+        if copied != 0 && crate::cardpool::in_front(from as u64, (to - from) as u64) {
+            crate::cardpool::front_refreshed(shadow, from, to, copied as u64);
+        }
+        #[cfg(windows)]
         crate::arena::mirror::refreshed(from, copied as u64, us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);

@@ -995,6 +995,22 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// [`wrote`] for the title's CPU writes found by looking (a texture's
+/// refresh): in the pool not over what flights in the air write there
+/// ([`mark_cpu`]).
+pub(crate) fn wrote_cpu(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for made in [0, 1].into_iter().filter_map(made_by) {
+        if made.idx == 1 {
+            mark_cpu(made, at, len);
+        } else {
+            mark(made, at, len);
+        }
+    }
+}
+
 /// The arena's 64 KiB `blocks` were noted written by `crate::watch` (due:
 /// a view of their page outside the arena may have been written, the
 /// title's stores through its CPU or pool view): to be sent, and counted for
@@ -1084,7 +1100,7 @@ fn sweep_pool() {
         }
     }
     if !blocks.is_empty() {
-        let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
         let clobbered: usize = blocks.iter().filter(|&&(a, b)| meets(&gpu, a, b)).map(|(a, b)| b - a).sum();
         drop(gpu);
         COUNTS[CLOBBERED].fetch_add(clobbered as u64, Relaxed);
@@ -1146,6 +1162,26 @@ struct Back {
 }
 
 static BACKS: Mutex<Vec<Back>> = Mutex::new(Vec::new());
+
+/// The ranges of the pool shaders of submissions not yet landed may write
+/// (title address, end), merged: rebuilt from [`BACKS`] when one is sent or
+/// landed. Sends of the title's CPU writes leave them out ([`mark_cpu`]):
+/// the mirror holds newer bytes there than title memory until they land.
+/// Once landed they are sent as any (before, every range ever declared was
+/// left out for good, and the title's later writes there never reached the
+/// mirror: some faces stayed gray, 2026-12-01).
+static IN_AIR: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// [`IN_AIR`] made again from `backs`.
+fn rebuild_in_air(backs: &[Back]) {
+    let mut set = BTreeMap::new();
+    for back in backs {
+        for &(title, len, _) in &back.items {
+            insert(&mut set, title, title + len);
+        }
+    }
+    *IN_AIR.lock().unwrap_or_else(|e| e.into_inner()) = set;
+}
 
 /// The bytes the pass compares a group and lands a record: a block.
 pub(crate) const BACK_BLOCK: usize = 256;
@@ -1229,6 +1265,7 @@ pub(crate) fn back_sent(number: u64, keep: Box<dyn Send>, data: usize, cap: u32,
         COUNTS[BACK_LOST].fetch_add(1, Relaxed);
     }
     backs.push(Back { number, _keep: keep, data, cap, items });
+    rebuild_in_air(&backs);
 }
 
 /// The flights up to submission `upto` have run (the relay's landing, before
@@ -1260,6 +1297,8 @@ fn land_backs_now(upto: u64) {
     let started = std::time::Instant::now();
     let safe = crate::safecopy::on();
     let (mut put, mut over) = (0u64, 0u64);
+    // The 4 KiB pages written, for those who read them (below).
+    let mut pages: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     const ENTRY: usize = 16 + BACK_BLOCK;
     for back in &taken {
         // SAFETY: the card is done writing the buffer (the flight ran); ours.
@@ -1289,6 +1328,7 @@ fn land_backs_now(upto: u64) {
                 let run = (!(bits >> d)).trailing_zeros() as usize;
                 let run = run.min(64 - d);
                 let (src, dst) = ((entry + 16 + d * 4) as *const u8, (base + d * 4) as *mut u8);
+                pages.insert((base + d * 4) / 4096);
                 if safe {
                     // SAFETY: the source lies in our buffer; title memory is
                     // written through the guarded copy.
@@ -1308,6 +1348,26 @@ fn land_backs_now(upto: u64) {
     if over > 0 {
         COUNTS[BACK_LOST].fetch_add(over, Relaxed);
     }
+    // What shaders wrote is in title memory now: told as the copies'
+    // landing tells it (`crate::watch::landed_direct`), so that textures
+    // picked by index over it are made due and textures in the card's
+    // memory or the mirror over it are detiled again. Not the mirror's own
+    // send: it holds these bytes already, and later flights may have written
+    // over them there.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for page in pages {
+        match spans.last_mut() {
+            Some(last) if last.0 + last.1 == page * 4096 => last.1 += 4096,
+            _ => spans.push((page * 4096, 4096)),
+        }
+    }
+    if !spans.is_empty() {
+        crate::descriptor::host::remapped_ranges(spans.iter().copied());
+        for &(at, len) in &spans {
+            crate::cardpool::card_written(at as u64, len as u64);
+        }
+    }
+    rebuild_in_air(&BACKS.lock().unwrap_or_else(|e| e.into_inner()));
     COUNTS[BACK_PUT].fetch_add(put, Relaxed);
     COUNTS[BACK_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     drop(taken);
@@ -1505,7 +1565,7 @@ fn verify_land(upto: u64) {
 /// `[at, at + len)` of the pool is to be sent, but for what shaders were ever
 /// declared to write there (the card's: see [`land_backs`]).
 fn mark_cpu(made: &Made, at: usize, len: usize) {
-    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
     let end = at + len;
     let mut from = at;
     let over: Vec<(usize, usize)> = gpu.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a, b)).collect();
@@ -1567,6 +1627,7 @@ pub(crate) fn sent(ranges: u64, bytes: u64, us: u64) {
 
 /// The frame line.
 pub(crate) fn line(frames: f64) {
+    crate::cardpool::census();
     if !asked() && !pool_on() {
         return;
     }

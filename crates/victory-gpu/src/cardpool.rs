@@ -62,8 +62,15 @@ const TRIES: usize = 8;
 /// is ~540 ns, and with them there the game ran at 4 fps (Series S,
 /// 2026-12-01, the list workers at 70% each).
 fn asked() -> Option<(u64, u64, u64)> {
-    static ASKED: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| {
+    // Kept once found, not while absent: `victory play` clears the
+    // `VICTORY_...` variables and sets its own while it prepares, and the
+    // memory model's default may only be there after that (a "none" kept
+    // from before left card pools off in every `play` start, 2026-12-01).
+    static ASKED: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
+    if let Some(found) = ASKED.get() {
+        return Some(*found);
+    }
+    let parsed = (|| {
         let v = std::env::var("VICTORY_CARD_POOLS").ok()?;
         let n: Vec<u64> = v.split(':').map(|p| p.trim().parse::<u64>().ok().map(|m| m << 20)).collect::<Option<_>>()?;
         let (total, lead, card) = match n[..] {
@@ -72,7 +79,94 @@ fn asked() -> Option<(u64, u64, u64)> {
             _ => return None,
         };
         (card > 0 && lead + card <= total && lead % (64 << 10) == 0 && card % (64 << 10) == 0).then_some((total, lead, card))
-    })
+    })()?;
+    Some(*ASKED.get_or_init(|| parsed))
+}
+
+/// What `VICTORY_CARD_POOLS` asks for (total, lead, front bytes), and
+/// whether a pool is made already: for the log.
+pub fn asked_for() -> String {
+    format!(
+        "{:?}, made {}, env {:?}",
+        asked(),
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        std::env::var("VICTORY_CARD_POOLS").ok()
+    )
+}
+
+/// Diagnostics: what lies in the card part (and, for comparison, the PC
+/// lead before it), logged every 10 s when it changed: the heaps of
+/// descriptors, the hooked heap, the title buffers and their host copies.
+pub(crate) fn census() {
+    static LAST: Mutex<(Option<std::time::Instant>, String)> = Mutex::new((None, String::new()));
+    let Some((front, end)) = front() else {
+        return;
+    };
+    {
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.0.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10)) {
+            return;
+        }
+    }
+    let lead = asked().map_or(0, |a| a.1);
+    let base = front.saturating_sub(lead);
+    let mut out = format!("reservation {base:#x}, lead {base:#x}..{front:#x} (PC), card part {front:#x}..{end:#x}");
+    let off = |a: u64| a.wrapping_sub(base);
+    for (a, b) in crate::descriptor::shader_heaps().into_iter().filter(|&(a, b)| a < end && b > base) {
+        out.push_str(&format!("; DESCRIPTOR HEAP +{:#x}..+{:#x}{}", off(a), off(b), if a < end && b > front { " IN THE CARD PART" } else { "" }));
+    }
+    let (hb, hl) = crate::heap_hooks::hooked_heap();
+    if hl != 0 && (hb as u64) < end && (hb + hl) as u64 > base {
+        out.push_str(&format!("; HOOKED HEAP +{:#x}..+{:#x}", off(hb as u64), off((hb + hl) as u64)));
+    }
+    let buffers = crate::shadow::buffers_overlapping(base, end);
+    out.push_str(&format!("; {} title buffers:", buffers.len()));
+    for (a, b, copy) in buffers.iter().take(40) {
+        let part = if *b <= front { "lead" } else if *a >= front { "card" } else { "ACROSS" };
+        let copy = match copy {
+            None => "no copy".to_owned(),
+            Some((place, card)) => format!("copy{}{}", if *place { " in place" } else { "" }, if *card { " +card side" } else { "" }),
+        };
+        out.push_str(&format!(" [+{:#x}..+{:#x} {part}, {copy}]", off(*a), off(*b)));
+    }
+    let copies = FRONT_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut copies: Vec<_> = copies.into_iter().collect();
+    copies.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+    out.push_str(&format!("; copies refreshed over the front since the last census: {}", copies.len()));
+    for ((s, l, window, place, card, parts), (n, bytes)) in copies.iter().take(12) {
+        out.push_str(&format!(
+            " [{} +{:#x}..+{:#x} ({:.1} MiB){}{}{}: {n} refreshes, {:.1} MB]",
+            if *window { "window" } else { "buffer" },
+            off(*s),
+            off(*s + *l),
+            *l as f64 / 1048576.0,
+            if *place { " in place" } else { "" },
+            if *card { " +card side" } else { "" },
+            if *parts > 0 { format!(" {parts} parts") } else { String::new() },
+            *bytes as f64 / 1e6
+        ));
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.0 = Some(std::time::Instant::now());
+    if last.1 != out {
+        tracing::info!("card pools census: {out}");
+        last.1 = out;
+    }
+}
+
+/// Copies whose refreshes copied bytes from a range touching the front,
+/// by copy: (start, len, window, in place, card, parts) -> refreshes, bytes.
+static FRONT_COPIES: Mutex<Option<std::collections::HashMap<(u64, u64, bool, bool, bool, usize), (u64, u64)>>> = Mutex::new(None);
+
+/// A refresh of `[from, to)` of `shadow` copied `bytes` and touches the
+/// front: noted for [`census`].
+pub(crate) fn front_refreshed(shadow: &crate::shadow::Shadow, from: usize, to: usize, bytes: u64) {
+    let _ = (from, to);
+    let key = crate::shadow::describe(shadow);
+    let mut m = FRONT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.get_or_insert_with(std::collections::HashMap::new).entry(key).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += bytes;
 }
 
 /// One reservation made so.
