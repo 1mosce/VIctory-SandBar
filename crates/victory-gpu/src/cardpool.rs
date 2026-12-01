@@ -70,17 +70,21 @@ fn asked() -> Option<(u64, u64, u64)> {
     if let Some(found) = ASKED.get() {
         return Some(*found);
     }
-    let parsed = (|| {
-        let v = std::env::var("VICTORY_CARD_POOLS").ok()?;
-        let n: Vec<u64> = v.split(':').map(|p| p.trim().parse::<u64>().ok().map(|m| m << 20)).collect::<Option<_>>()?;
-        let (total, lead, card) = match n[..] {
-            [total, card] => (total, 0, card),
-            [total, lead, card] => (total, lead, card),
-            _ => return None,
-        };
-        (card > 0 && lead + card <= total && lead % (64 << 10) == 0 && card % (64 << 10) == 0).then_some((total, lead, card))
-    })()?;
+    let parsed = parse_pools(&std::env::var("VICTORY_CARD_POOLS").ok()?)?;
     Some(*ASKED.get_or_init(|| parsed))
+}
+
+/// [`asked`]'s reading of `VICTORY_CARD_POOLS`, without the environment:
+/// `<reservation MiB>:<PC MiB>:<card MiB>` or `<reservation MiB>:<card MiB>`
+/// as (total, lead, card) bytes, `None` if it is not one of those.
+fn parse_pools(v: &str) -> Option<(u64, u64, u64)> {
+    let n: Vec<u64> = v.split(':').map(|p| p.trim().parse::<u64>().ok().map(|m| m << 20)).collect::<Option<_>>()?;
+    let (total, lead, card) = match n[..] {
+        [total, card] => (total, 0, card),
+        [total, lead, card] => (total, lead, card),
+        _ => return None,
+    };
+    (card > 0 && lead + card <= total && lead % (64 << 10) == 0 && card % (64 << 10) == 0).then_some((total, lead, card))
 }
 
 /// What `VICTORY_CARD_POOLS` asks for (total, lead, front bytes), and
@@ -267,15 +271,32 @@ static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// `xmem` tells each call of the title's there (its setup, while this is
 /// new).
 pub fn in_reservation(at: u64, len: u64) -> bool {
-    let (lo, hi) = (WHOLE[0].load(Relaxed), WHOLE[1].load(Relaxed));
+    touches(WHOLE[0].load(Relaxed), WHOLE[1].load(Relaxed), at, len)
+}
+
+/// Whether `[at, at + len)` (an empty range as its first byte) touches
+/// `[lo, hi)`; nothing does while `lo` is 0 (none made).
+fn touches(lo: u64, hi: u64, at: u64, len: u64) -> bool {
     lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo
+}
+
+/// Whether `[at, at + len)` lies whole in `[lo, hi)`; nothing does while
+/// `lo` is 0 (none made).
+fn lies_within(lo: u64, hi: u64, at: u64, len: u64) -> bool {
+    lo != 0 && at >= lo && at.saturating_add(len) <= hi
+}
+
+/// The 64 KiB blocks [`card_written`] counts `[at, at + len)` in (an empty
+/// range: its first byte's).
+fn card_blocks(at: u64, len: u64) -> std::ops::Range<u64> {
+    const BLOCK: u64 = 64 << 10;
+    at / BLOCK..(at + len.max(1)).div_ceil(BLOCK)
 }
 
 /// Whether `[at, at + len)` touches the front of a reservation made so, or
 /// a whole allocation in the card's memory ([`allocate`]).
 pub fn in_front(at: u64, len: u64) -> bool {
-    let (lo, hi) = (FRONT[0].load(Relaxed), FRONT[1].load(Relaxed));
-    (lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo) || in_whole(at, len)
+    touches(FRONT[0].load(Relaxed), FRONT[1].load(Relaxed), at, len) || in_whole(at, len)
 }
 
 /// Writes into title memory in the card's memory, as told (`crate::arena`'s
@@ -294,14 +315,13 @@ static CARD_NOTICES: AtomicU64 = AtomicU64::new(0);
 /// whose textures are detiled on the card the same way), its blocks' count
 /// goes up.
 pub(crate) fn card_written(at: u64, len: u64) {
-    const BLOCK: u64 = 64 << 10;
     if len == 0 || !(in_front(at, len) || crate::arena::mirror::counts(at, len)) {
         return;
     }
     let n = CARD_NOTICES.fetch_add(1, Relaxed) + 1;
     let mut writes = CARD_WRITES.lock().unwrap_or_else(|e| e.into_inner());
     let writes = writes.get_or_insert_with(std::collections::HashMap::new);
-    for b in at / BLOCK..(at + len).div_ceil(BLOCK) {
+    for b in card_blocks(at, len) {
         writes.insert(b, n);
     }
 }
@@ -309,16 +329,14 @@ pub(crate) fn card_written(at: u64, len: u64) {
 /// The latest write notice's count over `[at, at + len)` (0: none since the
 /// start); [`card_written`].
 pub(crate) fn card_generation(at: u64, len: u64) -> u64 {
-    const BLOCK: u64 = 64 << 10;
     let writes = CARD_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    writes.as_ref().map_or(0, |w| (at / BLOCK..(at + len.max(1)).div_ceil(BLOCK)).filter_map(|b| w.get(&b)).copied().max().unwrap_or(0))
+    writes.as_ref().map_or(0, |w| card_blocks(at, len).filter_map(|b| w.get(&b)).copied().max().unwrap_or(0))
 }
 
 /// Whether `[at, at + len)` lies whole in the card's memory (a front or a
 /// whole allocation): ours, mapped whole for as long as the process runs.
 pub(crate) fn holds(at: u64, len: u64) -> bool {
-    let (lo, hi) = (FRONT[0].load(Relaxed), FRONT[1].load(Relaxed));
-    if lo != 0 && at >= lo && at.saturating_add(len) <= hi {
+    if lies_within(FRONT[0].load(Relaxed), FRONT[1].load(Relaxed), at, len) {
         return true;
     }
     in_whole(at, len) && WHOLES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| at >= w.base && at + len <= w.base + w.len)
@@ -346,8 +364,7 @@ static WHOLES: Mutex<Vec<Whole>> = Mutex::new(Vec::new());
 static WHOLE_SPAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn in_whole(at: u64, len: u64) -> bool {
-    let (lo, hi) = (WHOLE_SPAN[0].load(Relaxed), WHOLE_SPAN[1].load(Relaxed));
-    if lo == 0 || at >= hi || at.saturating_add(len.max(1)) <= lo {
+    if !touches(WHOLE_SPAN[0].load(Relaxed), WHOLE_SPAN[1].load(Relaxed), at, len) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -733,13 +750,51 @@ pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Pl
     }
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.as_ref()?;
-    if start < pool.base || start + len.max(1) > pool.base + pool.front {
-        return None;
-    }
-    let bias = start - pool.base;
+    let bias = front_bias(pool.base, pool.front, start, len)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.front_buffer.GetGPUVirtualAddress() } + bias;
     Some(crate::inplace::Placed { buffer: pool.front_buffer.clone(), heap: pool.front_heap.clone(), gpu, bias, keep: None })
+}
+
+/// Where title memory `[start, start + len)` lies in a front of `front` bytes
+/// at `base` (an empty range as its first byte), if it lies there whole: the
+/// offset in the front's buffer.
+fn front_bias(base: u64, front: u64, start: u64, len: u64) -> Option<u64> {
+    (start >= base && start + len.max(1) <= base + front).then(|| start - base)
+}
+
+/// How [`reserved_for`] maps a title buffer of `size` bytes from `start`
+/// over a reservation whose card part of `front` bytes lies at `base` with
+/// `back` bytes behind it, in 64 KiB tiles: the tiles before the card part
+/// (the lead's copy), in it, and behind it (the back's copy), and the card
+/// part's first tile the buffer's front tiles take. `None`: not a buffer
+/// across the card part's edge, as [`reserved_for`] takes, or not on tiles.
+#[derive(Debug, PartialEq, Eq)]
+struct Across {
+    /// The bytes before the card part (the lead's copy's heap).
+    lead: u64,
+    lead_tiles: u32,
+    front_tiles: u32,
+    back_tiles: u32,
+    front_offset: u32,
+}
+
+fn across(base: u64, front: u64, back: u64, start: u64, size: u64) -> Option<Across> {
+    const TILE: u64 = 64 << 10;
+    let (front_end, end) = (base + front, base + front + back);
+    // (A part before the card part: in the PC's memory, a copy of its own.)
+    let lead = base.saturating_sub(start);
+    // (A buffer whole in the card part is placed there as it is; one that
+    // ends at the card part's end, with nothing behind it, is taken here.)
+    let crosses = start < base && start + size > base || start + size > front_end;
+    if start >= front_end || !crosses || start + size > end || lead % TILE != 0 || (start.max(base) - base) % TILE != 0 {
+        return None;
+    }
+    let lead_tiles = (lead / TILE) as u32;
+    // (Up to the card part's end, or the buffer's if that comes first.)
+    let front_tiles = (((start + size).min(front_end) - start.max(base)).div_ceil(TILE)) as u32;
+    let back_tiles = (size.div_ceil(TILE) as u32).saturating_sub(lead_tiles + front_tiles);
+    Some(Across { lead, lead_tiles, front_tiles, back_tiles, front_offset: ((start.max(base) - base) / TILE) as u32 })
 }
 
 /// A title buffer of `size` bytes from `start` that begins in the front and
@@ -750,18 +805,10 @@ pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Pl
 /// ends. Mapped on the host's queue, and waited for (once, while the title
 /// loads).
 pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64, u64)> {
-    const TILE: u64 = 64 << 10;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.as_mut()?;
-    let (front_end, end) = (pool.base + pool.front, pool.base + pool.front + pool.back);
-    // (A part before the card part: in the PC's memory, a copy of its own.)
-    let lead = pool.base.saturating_sub(start);
-    // (A buffer whole in the card part is placed there as it is; one that
-    // ends at the card part's end, with nothing behind it, is taken here.)
-    let crosses = start < pool.base && start + size > pool.base || start + size > front_end;
-    if start >= front_end || !crosses || start + size > end || lead % TILE != 0 || (start.max(pool.base) - pool.base) % TILE != 0 {
-        return None;
-    }
+    let front_end = pool.base + pool.front;
+    let Across { lead, lead_tiles, front_tiles, back_tiles, front_offset } = across(pool.base, pool.front, pool.back, start, size)?;
     let host = crate::host::host()?;
     if lead > 0 && pool.lead_heap.is_none() {
         match make_heap(&host.device, D3D12_HEAP_TYPE_DEFAULT, lead) {
@@ -781,10 +828,6 @@ pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64
     }
     let reserved = reserved?;
     let queue = host.queue();
-    let lead_tiles = (lead / TILE) as u32;
-    // (Up to the card part's end, or the buffer's if that comes first.)
-    let front_tiles = (((start + size).min(front_end) - start.max(pool.base)).div_ceil(TILE)) as u32;
-    let back_tiles = (size.div_ceil(TILE) as u32).saturating_sub(lead_tiles + front_tiles);
     let map = |at: u32, tiles: u32, heap: &ID3D12Heap, offset: u32| {
         let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: at, Y: 0, Z: 0, Subresource: 0 };
         let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: tiles, Height: 1, Depth: 1 };
@@ -801,7 +844,7 @@ pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64
     if let Some(lead_heap) = pool.lead_heap.as_ref().filter(|_| lead_tiles > 0) {
         map(0, lead_tiles, lead_heap, 0);
     }
-    map(lead_tiles, front_tiles, &pool.front_heap, ((start.max(pool.base) - pool.base) / TILE) as u32);
+    map(lead_tiles, front_tiles, &pool.front_heap, front_offset);
     if let Some(back_heap) = back_heap.filter(|_| back_tiles > 0) {
         map(lead_tiles + front_tiles, back_tiles, back_heap, 0);
     }
@@ -1141,5 +1184,155 @@ mod report_tests {
         // a URL a browser takes as it is: no spaces or raw brackets
         assert!(!REPORT_URL.contains(' ') && !REPORT_URL.contains('[') && !REPORT_URL.contains(']'));
         assert!(REPORT_CAPTION.contains("card pools"));
+    }
+}
+
+/// The card pools' arithmetic, without a device or the environment: what
+/// `VICTORY_CARD_POOLS` asks for, which ranges touch or lie in the parts
+/// made, and how a title buffer is laid over the card part.
+#[cfg(test)]
+mod mapping_tests {
+    use super::{Across, across, card_blocks, front_bias, lies_within, parse_pools, touches};
+
+    const MIB: u64 = 1 << 20;
+    const TILE: u64 = 64 << 10;
+
+    #[test]
+    fn the_pools_asked_for_are_read_in_mib() {
+        // the memory model's default: lead in the PC's memory, then the card part
+        assert_eq!(parse_pools("185:38:47"), Some((185 * MIB, 38 * MIB, 47 * MIB)));
+        // two numbers: no lead
+        assert_eq!(parse_pools("185:47"), Some((185 * MIB, 0, 47 * MIB)));
+        // each number trimmed
+        assert_eq!(parse_pools(" 185 : 38 :47 "), Some((185 * MIB, 38 * MIB, 47 * MIB)));
+        // lead and card part fill it whole: nothing behind
+        assert_eq!(parse_pools("185:138:47"), Some((185 * MIB, 138 * MIB, 47 * MIB)));
+        // MiB are whole 64 KiB tiles, so any sizes that fit are on tiles
+        let (_, lead, card) = parse_pools("3:1:1").unwrap();
+        assert!(lead % TILE == 0 && card % TILE == 0);
+    }
+
+    #[test]
+    fn pools_that_cannot_be_made_are_not_asked_for() {
+        for v in [
+            "",
+            "185",
+            "185:1:2:3",
+            "185:0",
+            "185:38:0",
+            "185:150:47",
+            "185:139:47",
+            "47:48",
+            "185:-1:47",
+            "185:38.5:47",
+            "185:x:47",
+            "185::47",
+            "on",
+        ] {
+            assert_eq!(parse_pools(v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_touches_a_part_by_any_byte() {
+        let (lo, hi) = (0x1000, 0x2000);
+        assert!(touches(lo, hi, lo, 1));
+        assert!(touches(lo, hi, hi - 1, 1));
+        assert!(touches(lo, hi, lo - 1, 2));
+        assert!(!touches(0, u64::MAX, 0x10, 0x10), "none made");
+        assert!(!touches(lo, hi, lo - 1, 1), "ends where it begins");
+        assert!(!touches(lo, hi, hi, 1), "begins where it ends");
+        // an empty range is its first byte
+        assert!(touches(lo, hi, lo, 0));
+        assert!(!touches(lo, hi, lo - 1, 0));
+        assert!(!touches(lo, hi, hi, 0));
+        // reaching past the top of the address space: no overflow
+        assert!(touches(lo, u64::MAX, u64::MAX - 1, u64::MAX));
+    }
+
+    #[test]
+    fn a_range_lies_in_a_part_only_whole() {
+        let (lo, hi) = (0x1000, 0x2000);
+        assert!(lies_within(lo, hi, lo, hi - lo));
+        assert!(lies_within(lo, hi, lo + 0x10, 0x10));
+        assert!(!lies_within(lo, hi, lo, hi - lo + 1));
+        assert!(!lies_within(lo, hi, lo - 1, 2));
+        assert!(!lies_within(0, hi, 0, 0x10), "none made");
+        assert!(!lies_within(lo, hi, lo, u64::MAX), "no overflow");
+    }
+
+    #[test]
+    fn writes_are_counted_by_the_64_kib_blocks_they_touch() {
+        assert_eq!(card_blocks(0, 1), 0..1);
+        assert_eq!(card_blocks(0, 0), 0..1, "an empty range is its first byte's block");
+        assert_eq!(card_blocks(TILE - 1, 2), 0..2);
+        assert_eq!(card_blocks(TILE, TILE), 1..2);
+        assert_eq!(card_blocks(TILE, TILE + 1), 1..3);
+        assert_eq!(card_blocks(5 * TILE + 3, 0), 5..6);
+    }
+
+    #[test]
+    fn memory_whole_in_the_front_is_placed_at_its_offset() {
+        let (base, front) = (0x1_0000_0000, 47 * MIB);
+        assert_eq!(front_bias(base, front, base, front), Some(0));
+        assert_eq!(front_bias(base, front, base + 0x100, 0), Some(0x100));
+        assert_eq!(front_bias(base, front, base + front - 1, 1), Some(front - 1));
+        assert_eq!(front_bias(base, front, base + front - 1, 2), None, "past the front's end");
+        assert_eq!(front_bias(base, front, base + front, 0), None, "an empty range at the end is its first byte, behind");
+        assert_eq!(front_bias(base, front, base - 1, 2), None, "begins before the front");
+    }
+
+    /// The card part at `BASE`, as `VICTORY_CARD_POOLS=185:38:47` makes it.
+    const BASE: u64 = 0x1_0000_0000;
+    const FRONT: u64 = 47 * MIB;
+    const BACK: u64 = 100 * MIB;
+
+    fn plan(start: u64, size: u64) -> Option<Across> {
+        across(BASE, FRONT, BACK, start, size)
+    }
+
+    #[test]
+    fn a_buffer_from_the_lead_through_the_card_part_to_the_back_is_three_mappings() {
+        let a = plan(BASE - 37 * MIB, 174 * MIB).unwrap();
+        assert_eq!(a, Across { lead: 37 * MIB, lead_tiles: 37 * 16, front_tiles: 47 * 16, back_tiles: 90 * 16, front_offset: 0 });
+        assert_eq!(u64::from(a.lead_tiles + a.front_tiles + a.back_tiles), (174 * MIB).div_ceil(TILE));
+        // from the lead to the card part's end, nothing behind
+        let a = plan(BASE - MIB, 48 * MIB).unwrap();
+        assert_eq!((a.lead_tiles, a.front_tiles, a.back_tiles), (16, 47 * 16, 0));
+        // from the lead into the card part, ending in it (and not on a tile)
+        let a = plan(BASE - MIB, MIB + 1).unwrap();
+        assert_eq!((a.lead_tiles, a.front_tiles, a.back_tiles), (16, 1, 0));
+    }
+
+    #[test]
+    fn a_buffer_from_inside_the_card_part_takes_its_tiles_from_there() {
+        let a = plan(BASE + 10 * MIB, 50 * MIB).unwrap();
+        assert_eq!(a, Across { lead: 0, lead_tiles: 0, front_tiles: 37 * 16, back_tiles: 13 * 16, front_offset: 10 * 16 });
+        // a size not on tiles: its last tile behind
+        let a = plan(BASE + 46 * MIB, MIB + 1).unwrap();
+        assert_eq!((a.lead_tiles, a.front_tiles, a.back_tiles, a.front_offset), (0, 16, 1, 46 * 16));
+        // to the reservation's very end
+        let a = plan(BASE, FRONT + BACK).unwrap();
+        assert_eq!((a.front_tiles, a.back_tiles), (47 * 16, 100 * 16));
+    }
+
+    #[test]
+    fn buffers_not_across_the_card_parts_edge_are_left_as_they_are() {
+        // whole in the card part, or ending at its end: placed as they are
+        assert_eq!(plan(BASE + MIB, MIB), None);
+        assert_eq!(plan(BASE + MIB, 46 * MIB), None);
+        assert_eq!(plan(BASE, FRONT), None);
+        // whole in the lead, or ending where the card part begins
+        assert_eq!(plan(BASE - 2 * MIB, MIB), None);
+        assert_eq!(plan(BASE - MIB, MIB), None);
+        // beginning at the card part's end or behind
+        assert_eq!(plan(BASE + FRONT, MIB), None);
+        assert_eq!(plan(BASE + FRONT + MIB, MIB), None);
+        // reaching past the reservation's end
+        assert_eq!(plan(BASE + 10 * MIB, 200 * MIB), None);
+        assert_eq!(plan(BASE, FRONT + BACK + 1), None);
+        // not on a tile: in the lead, or in the card part
+        assert_eq!(plan(BASE - TILE / 2, 100 * MIB), None);
+        assert_eq!(plan(BASE + TILE / 2, 100 * MIB), None);
     }
 }
