@@ -2113,6 +2113,16 @@ fn create_default_buffer(
     res.ok_or_else(windows::core::Error::empty)
 }
 
+/// Names one of our structures or their scratch, so that a device-removed
+/// page fault (`crate::host::log_removal_context`) says it was inside one.
+/// Only with the faulting address kept ([`crate::host::dred_kept`]).
+fn name(buffer: &ID3D12Resource, text: impl FnOnce() -> String) {
+    if crate::host::dred_kept().0 {
+        // SAFETY: a plain call on a live object.
+        let _ = unsafe { buffer.SetName(&windows::core::HSTRING::from(text())) };
+    }
+}
+
 impl HwRtManager {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let device5: ID3D12Device5 = device.cast()?;
@@ -2296,6 +2306,7 @@ impl HwRtManager {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
+        name(&buffer, || "hwrt empty TLAS".to_owned());
         let scratch = create_default_buffer(
             device,
             info.ScratchDataSizeInBytes.max(256),
@@ -2367,6 +2378,7 @@ impl HwRtManager {
                 .ok()?;
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
+                name(&made, || format!("hwrt scratch/work lease {bucket} bytes"));
                 made
             }
         };
@@ -2618,6 +2630,7 @@ impl HwRtManager {
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )
         .ok()?;
+        name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
@@ -4544,6 +4557,22 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let Some(mgr) = manager() else { return false };
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
+    // In the trail a device loss prints (`crate::host::log_removal_context`):
+    // our own work on the card, beside the title's.
+    crate::host::trail(|| match &op {
+        HwRtOp::Build(builds) => {
+            let tlas = builds.iter().filter(|b| b.is_tlas).count();
+            let rehydrates = builds.iter().filter(|b| b.is_rehydrate).count();
+            format!(
+                "hardware RT: {} structure builds recorded ({tlas} TLAS, {rehydrates} rehydrates), list {:#x}",
+                builds.len(),
+                std::ptr::from_ref(list) as usize
+            )
+        }
+        HwRtOp::Copy { dest, src, mode } => {
+            format!("hardware RT: structure copy recorded {src:#x} to {dest:#x} (mode {mode})")
+        }
+    });
     match op {
         HwRtOp::Build(builds) => {
             // A marker before each piece of our own work on the card
