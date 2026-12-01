@@ -4572,6 +4572,17 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// Held by the tests that make page-mapping copies (which hold the whole
+    /// of title memory while they change it) and by the test of reads by
+    /// range, whose read apart from its remapping must never wait: run side
+    /// by side, a copy of another test made it wait.
+    static WHOLE_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn whole_memory() -> std::sync::MutexGuard<'static, ()> {
+        WHOLE_MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
@@ -5279,6 +5290,7 @@ mod tests {
     /// source an earlier range of the same call maps is served.
     #[test]
     fn batched_copies_that_cannot_be_served_change_nothing() {
+        let _whole = whole_memory();
         if side_by_side() <= 1 {
             return;
         }
@@ -5825,6 +5837,7 @@ mod tests {
     /// never meets its gap.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        let _whole = whole_memory();
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
@@ -5938,6 +5951,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _whole = whole_memory();
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
@@ -6003,6 +6017,7 @@ mod tests {
     /// (`a_failed_alias_leaves_the_destination_it_showed`).
     #[test]
     fn a_batched_copy_with_an_unknown_source_leaves_every_destination_it_showed() {
+        let _whole = whole_memory();
         let physical_pages = allocate(4);
         let reserve = |n: usize| {
             XMemVirtualAlloc(
