@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        For anything that looks wrong. A screenshot or a short video helps a lot.
+        For anything that looks wrong. Describe it in words and attach the log. Add a screenshot only if the fault is hard to describe, cropped to the fault. Please don't attach gameplay or cutscene videos.
         If the problem goes away with one of the memory switches off ([docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off)), use the **Memory model problem** form instead and say which switch made the difference.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
   - type: textarea
     id: what
     attributes:
       label: What looks wrong
-      description: Where in the game, and what it should look like. Drag screenshots or a video here.
+      description: Where in the game, what you see, what it should look like, and the time it happened (to match the log). A cropped screenshot of the fault is fine; no videos.
     validations:
       required: true
   - type: input
