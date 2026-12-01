@@ -102,6 +102,7 @@ static CARD_MAPPED: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_PROCESS_MEMORY=0`): with a driver that maps the card's memory
 /// into the process, the card's memory this process holds, which its commit
 /// counts.
+#[allow(dead_code, reason = "upstream's texture commit line (e16efd7d) reads it; SandBar did not take that")]
 pub(crate) fn card_mapped() -> Option<u64> {
     CARD_MAPPED.load(Relaxed).checked_sub(1)
 }
