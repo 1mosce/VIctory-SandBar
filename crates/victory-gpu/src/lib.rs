@@ -31,6 +31,8 @@ mod cardmeter;
 #[cfg(windows)]
 pub mod cardpool;
 #[cfg(windows)]
+mod arena;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
@@ -337,6 +339,8 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,
 };
+#[cfg(windows)]
+pub use arena::arena_reserved;
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,

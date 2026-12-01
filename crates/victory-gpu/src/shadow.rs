@@ -4866,6 +4866,9 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let kept = crate::dxr::keep_answers(at, title, merged);
     let merged = kept.as_deref().unwrap_or(merged);
     crate::watch::landing(at, title.len());
+    // The arena uploaded on write: told again once the bytes are in, on
+    // whichever way out (`crate::arena`).
+    let _noting = crate::arena::Noting::new(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
         return merged.len();
@@ -7532,6 +7535,12 @@ impl Shadow {
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        }
+        // `VICTORY_ARENA_UPLOAD_CHECK=1`: what of the arena this leaves as it
+        // was, compared with title memory (a sample; `crate::arena::check`).
+        if crate::arena::check_on() {
+            let taken: Vec<(usize, usize)> = runs.iter().map(|r| (r.0, r.1)).collect();
+            crate::arena::check(self.start as usize, self.data.cast_const(), from, to, &taken);
         }
         let bytes = if runs.is_empty() {
             0

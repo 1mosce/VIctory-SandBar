@@ -636,6 +636,9 @@ fn virtual_alloc_traced(
     // For hosts that cannot be asked whether memory is a placeholder (Wine).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         victory_gpu::title_placeholder_reserved(at as usize, size);
+        // The title's big GPU arena, uploaded on write if asked
+        // (`VICTORY_ARENA_UPLOAD=1`, `victory_gpu::arena`).
+        victory_gpu::arena_reserved(at as usize, size, asked);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
