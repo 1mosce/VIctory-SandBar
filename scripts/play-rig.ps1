@@ -1,4 +1,4 @@
-# Starts the title on VIctory-NVIDIA with settings worked out for THIS PC: the processor's fast and slow cores,
+# Starts the title on VIctory-SandBar with settings worked out for THIS PC: the processor's fast and slow cores,
 # the card and its memory, how much memory Windows can still commit, the disk, the monitor. A wrapper around
 # `victory.exe play`; the layer and the title's files are not changed.
 #
