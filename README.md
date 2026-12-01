@@ -175,7 +175,7 @@ one made the difference.
 
 **Download** the latest release from
 [the releases page](https://github.com/SandBar-developer/VIctory-SandBar/releases)
-(a zip with `victory.exe`; no game files are included), or build it yourself
+(a zip with `victory.exe` and the rig launcher, `Play-MyRig.cmd`; no game files are included), or build it yourself
 (below). Then:
 
 1. Put `victory.exe` (from the zip, or `target\release\victory.exe`) into the folder of **your own dump** of
