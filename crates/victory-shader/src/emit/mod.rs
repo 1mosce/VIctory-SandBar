@@ -934,6 +934,17 @@ fn emit_strict(
                 false
             }
         };
+        // The reflections' and the screen probes' programs (`lower::wide_fallback_skipped`,
+        // `VICTORY_WAVE_WIDE_FALLBACK_SKIP`) take only the exact forms that cost no barrier:
+        // not folded, not deep skips or wave-wide branches, not the approximate local waves.
+        // In those forms they left white specks on the walls and ceilings indoors and in the
+        // air, a grey wash on the ceilings and glitter in windows; left untranslated, as on
+        // 2026-11-28 when the skip list was made, their dispatches are dropped and the stand-in
+        // for the indirect light lights the rooms (`victory-gpu`'s `ambient`). Folding before
+        // the wave-wide forms (05d1c564, 2026-11-29) had brought them back. `VICTORY_WAVE_WIDE=1`
+        // still widens them; `VICTORY_WAVE_WIDE_FALLBACK_SKIP=` (empty) takes every form again.
+        let skipped =
+            lower::wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "1");
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |label: &str, p: Option<ir::Program>| {
@@ -1055,6 +1066,9 @@ fn emit_strict(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped {
+                break;
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
@@ -1152,7 +1166,7 @@ fn emit_strict(
                 }
             }
         }
-        if local_on && !exact_only {
+        if local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1181,7 +1195,7 @@ fn emit_strict(
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
-        if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
+        if several && !wide_on && !wide_off && !skipped && lower::pair::pair_allowed() {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
             let bases = [
@@ -1198,7 +1212,7 @@ fn emit_strict(
                 }
             }
         }
-        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
+        if crate::fold::enabled() && !skipped && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {
             return Ok(shader);
@@ -1208,7 +1222,7 @@ fn emit_strict(
         // compute programs in v2026.11.29.02, and foliage flickered from an empty
         // shader cache). Those few are folded after all; `VICTORY_WAVE_FOLDED=0`
         // leaves them out.
-        if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+        if !crate::fold::enabled() && crate::fold::last_resort() && !skipped && fold_named(c) {
             let r = folded(c, native, why);
             if why {
                 match &r {
@@ -1228,7 +1242,9 @@ fn emit_strict(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+                // (not the reflections' and screen probes' programs: see `skipped` above)
+                && (!lower::wide_fallback_skipped() || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {

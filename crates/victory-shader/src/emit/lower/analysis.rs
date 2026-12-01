@@ -337,7 +337,8 @@ const WIDE_SKIP_DEFAULT: [&str; 20] = [
 
 /// Whether the program being translated ([`with_program`]) is one of
 /// `VICTORY_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
-/// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none.
+/// Unset: [`WIDE_SKIP_DEFAULT`]; empty: none. Nor are they folded or given the approximate
+/// forms (`emit_strict`'s `skipped`): what no exact barrier-free form takes is left out.
 pub(in crate::emit) fn wide_fallback_skipped() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
