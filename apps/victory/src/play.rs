@@ -1184,6 +1184,55 @@ fn shader_model() -> Option<((u32, u32), Option<String>)> {
     read_shader_model(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Whether the game's card runs DXR 1.1, asked by a process of our own (`victory hardware-rt`,
+/// for the same reason as [`shader_model`]). `false` when it cannot tell.
+#[cfg(windows)]
+fn card_has_hardware_rt() -> bool {
+    let Ok(program) = std::env::current_exe() else { return false };
+    std::process::Command::new(program)
+        .arg("hardware-rt")
+        .env_remove("VICTORY_LOG_FILE")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "dxr 1.1"))
+}
+
+/// The F1 menu's RAY TRACING (`VICTORY_BVH_BUILDER=1`) on the card's ray tracing cores where it
+/// has them (`VICTORY_HW_RT=1`, which turns the title's own builder off): unless
+/// `VICTORY_HW_RT` was given either way, or `VICTORY_RT_HARDWARE=0`. On an RTX 5080, roaming
+/// with ray tracing at native 1440p, the shaders' walk (the builder) gave 16.3 and 12.1 fps with
+/// 375 and 595 frames over 50 ms per 1,000, the card full, against 28.3 and 27.7 fps with 29 and
+/// 34 on the cores. `card` says whether the game's card runs DXR 1.1; it is asked only when this
+/// could apply. Whether it did.
+fn prefer_hardware_rt(s: &mut BTreeMap<String, String>, card: impl FnOnce() -> bool) -> bool {
+    let on = |k: &str| s.get(k).is_some_and(|v| v == "1");
+    if !on("VICTORY_BVH_BUILDER") || s.contains_key("VICTORY_HW_RT") || s.get("VICTORY_RT_HARDWARE").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if !card() {
+        return false;
+    }
+    s.insert("VICTORY_HW_RT".to_owned(), "1".to_owned());
+    true
+}
+
+/// [`prefer_hardware_rt`] on this process's environment, before the title starts: the one place
+/// both launchers go through (`victory play` and scripts\play-nvidia.ps1's `victory run`), and
+/// before anything reads `VICTORY_HW_RT` (the HLE module list, the translator).
+#[cfg(windows)]
+pub(crate) fn prefer_hardware_rt_env() {
+    let names = ["VICTORY_BVH_BUILDER", "VICTORY_HW_RT", "VICTORY_RT_HARDWARE"];
+    let mut s: BTreeMap<String, String> =
+        names.iter().filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v))).collect();
+    if prefer_hardware_rt(&mut s, card_has_hardware_rt) {
+        // SAFETY: before the title starts, from the thread that starts it; nothing has read the
+        // switch yet (`victory_gpu::hwrt::requested` reads it once, at the HLE module list).
+        unsafe { std::env::set_var("VICTORY_HW_RT", "1") };
+        println!("Ray tracing runs on this card's ray tracing cores (VICTORY_HW_RT=1; VICTORY_RT_HARDWARE=0: in shaders).");
+    }
+}
+
 /// What `victory shader-model` printed: the model (the last line with a dot) and the card it
 /// asked (its `card ...` line), so that a refusal names the card it measured (#1035).
 fn read_shader_model(text: &str) -> Option<((u32, u32), Option<String>)> {
@@ -1749,6 +1798,33 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
+    /// was given or `VICTORY_RT_HARDWARE=0`; the card is asked only when it could apply.
+    #[test]
+    fn ray_tracing_takes_the_cards_cores_where_it_has_them() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let mut s = map(&[("VICTORY_BVH_BUILDER", "1")]);
+        assert!(prefer_hardware_rt(&mut s, || true));
+        assert_eq!(s.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+
+        let mut s = map(&[("VICTORY_BVH_BUILDER", "1")]);
+        assert!(!prefer_hardware_rt(&mut s, || false), "a card without DXR 1.1 keeps the shaders' walk");
+        assert!(!s.contains_key("VICTORY_HW_RT"));
+
+        for given in [
+            map(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_HW_RT", "0")]),
+            map(&[("VICTORY_BVH_BUILDER", "1"), ("VICTORY_RT_HARDWARE", "0")]),
+            map(&[("VICTORY_BVH_BUILDER", "0")]),
+            map(&[]),
+        ] {
+            let mut s = given.clone();
+            assert!(!prefer_hardware_rt(&mut s, || panic!("the card is not asked here")));
+            assert_eq!(s, given);
+        }
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {

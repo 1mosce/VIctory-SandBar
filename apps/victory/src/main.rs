@@ -511,6 +511,11 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     ShaderModel,
+    /// Print whether the card the game runs on runs DXR 1.1, as hardware ray tracing needs
+    /// (`play` asks it in a process of its own, as for the shader model).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    HardwareRt,
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -767,6 +772,15 @@ fn main() -> Result<()> {
             match model {
                 Some((major, minor)) => println!("{major}.{minor}"),
                 None => println!("none"),
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::HardwareRt => {
+            match victory_hle::streamline::card_hardware_rt() {
+                Some(true) => println!("dxr 1.1"),
+                Some(false) => println!("no dxr 1.1"),
+                None => println!("no device"),
             }
             Ok(())
         }

@@ -569,9 +569,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         RT => [
-            "THE GAME LIGHT, SHADOWS AND REFLECTIONS. SOFTWARE: IN",
-            "SHADERS. HARDWARE: ON THE RAY TRACING CORES OF THE CARD",
-            "(A TRIAL). BOTH SLOWER. OFF: LIGHT ESTIMATE STANDS IN.",
+            "THE GAME LIGHT, SHADOWS AND REFLECTIONS. SOFTWARE: ON THE",
+            "RAY TRACING CORES WHERE THE CARD HAS THEM, ELSE IN SHADERS.",
+            "HARDWARE: THE CORES ALWAYS. OFF: LIGHT ESTIMATE STANDS IN.",
         ],
         "VICTORY_WATER_LIGHT" => [
             "ON: THE WATER GETS THE LIGHT OF ITS OWN DEPTH. OFF: THE",

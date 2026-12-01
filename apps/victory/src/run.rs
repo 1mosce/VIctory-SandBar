@@ -347,6 +347,8 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // RAY TRACING on the card's cores where it has them, for both launchers.
+        crate::play::prefer_hardware_rt_env();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
