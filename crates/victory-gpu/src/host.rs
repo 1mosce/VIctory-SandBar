@@ -2568,6 +2568,9 @@ struct PreludePlan {
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
     _aliased: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     submission: u64,
+    /// The submission's constant fills made by the card ([`card_fills`]):
+    /// in the first list's prelude only, which runs in front of them all.
+    card_fills: Vec<card_fills::Copy>,
 }
 
 struct PreludeJob {
@@ -4634,6 +4637,15 @@ struct Deferred {
     between_uavs: Vec<(ID3D12Resource, u64)>,
     /// Device-local scratch buffers already in `COMMON`, recycled on drop.
     retired_uavs: Vec<(ID3D12Resource, u64)>,
+    /// With `VICTORY_CARD_FILLS=1`: constant fills the card makes in front
+    /// of the submission ([`card_fills`]), and the ring buffer they go into
+    /// now `(buffer, capacity, used)`; it ends every submission common.
+    card_fills: Vec<card_fills::Fill>,
+    card_ring: Option<(ID3D12Resource, u64, u64)>,
+    /// Those fills since the list last wrote title memory (source, bytes):
+    /// the ring buffer and the GPU address, one fill for every ask, as
+    /// `filled` is for the CPU's.
+    card_filled: std::collections::HashMap<(usize, u64), (ID3D12Resource, u64), std::hash::BuildHasherDefault<AddressHash>>,
     /// What of ours the list's commands use and that may be used again only
     /// once the list has run its last time: let go when it is reset
     /// ([`HostList::hold`]).
@@ -4657,11 +4669,17 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
         self.constants.clear();
+        self.card_filled.clear();
     }
     /// Clears all recorded entries while preserving heap allocations for reuse.
     fn clear(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
+        self.card_fills.clear();
+        self.card_filled.clear();
+        if let Some((ring, cap, _)) = self.card_ring.take() {
+            self.retired_uavs.push((ring, cap));
+        }
         // As on drop: the list's device-local scratch buffers go back to
         // the pool (`uav_pool`).
         let mut uavs = std::mem::take(&mut self.retired_uavs);
@@ -4699,6 +4717,9 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled));
+        if let Some((ring, cap, _)) = self.card_ring.take() {
+            self.retired_uavs.push((ring, cap));
+        }
         let mut uavs = std::mem::take(&mut self.retired_uavs);
         uavs.append(&mut self.between_uavs);
         uav_pool::retire_uavs(uavs);
@@ -7393,6 +7414,7 @@ mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
+mod card_fills;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod fill_wait;
@@ -10128,6 +10150,10 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // The constant fills the card makes (`VICTORY_CARD_FILLS=1`), before
+        // anything below looks at the lists' steps by their index: a fill
+        // made as before after all is a step put among them here.
+        let mut card_copies = card_fills::gather(runs);
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -10378,7 +10404,8 @@ impl Host {
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
+            let card_copies = if run_idx == 0 { std::mem::take(&mut card_copies) } else { Vec::new() };
+            if let Some(plan) = list.prepare_prelude(uploads, this_submission, card_copies) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
         }
@@ -11879,7 +11906,12 @@ impl HostList {
     /// `None` when no prelude list is needed; otherwise
     /// [`HostList::record_prelude`] records the returned plan into this list's
     /// prelude command list.
-    fn prepare_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>, submission: u64) -> Option<PreludePlan> {
+    fn prepare_prelude(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+        submission: u64,
+        card_fills: Vec<card_fills::Copy>,
+    ) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -11890,7 +11922,13 @@ impl HostList {
             let tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
             crate::alias_rt::resolve_prelude(&tracker)
         };
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() {
+        if twins.is_empty()
+            && uploads.is_empty()
+            && states.is_empty()
+            && detiles.is_empty()
+            && aliased_prelude.is_empty()
+            && card_fills.is_empty()
+        {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -11991,7 +12029,13 @@ impl HostList {
         for copy in &aliased_prelude {
             aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
         }
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && detiles.is_empty()
+            && aliasing.is_empty()
+            && card_fills.is_empty()
+        {
             return None;
         }
         Some(PreludePlan {
@@ -12003,6 +12047,7 @@ impl HostList {
             detiles,
             _aliased: aliased_prelude,
             submission,
+            card_fills,
         })
     }
 
@@ -12027,6 +12072,8 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                // First, while every buffer is as the call found it (common).
+                card_fills::record(list, &plan.card_fills);
                 if !plan.aliasing.is_empty() {
                     crate::barstat::rb(list, &plan.aliasing);
                 }
@@ -16189,6 +16236,7 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
+        card_fills::line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
