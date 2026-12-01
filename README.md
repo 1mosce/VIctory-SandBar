@@ -10,18 +10,32 @@ copied there every frame.
 ![Before and after: where the title's memory lives and what is copied](docs/images/memory-model.png)
 
 > [!IMPORTANT]
-> **Requires Windows 11 version 24H2 or newer, with resizable BAR enabled.**
+> **Requires Windows 11 version 24H2 or newer, a GeForce RTX 30 series or newer
+> card, and resizable BAR enabled.**
 >
 > SandBar's memory model puts the title's memory in the card's memory through
-> resizable BAR ("ReBar"), using Direct3D 12 GPU upload heaps. Those exist only
-> on Windows 11 24H2 and newer. Windows 10 and Windows 11 23H2 or older do not
-> have them, even with ReBar on.
+> resizable BAR ("ReBar"), using Direct3D 12 GPU upload heaps. Microsoft's runtime
+> offers them only on Windows 11 24H2 (build 26100) and newer, and only when the
+> **whole** of the card's memory is visible through ReBar. Windows 10 and Windows 11
+> 23H2 or older never offer them, even with ReBar on. **GeForce RTX 20 and GTX 16
+> cards have no ReBar support from NVIDIA**, so they cannot use it at all.
 >
-> - Turn on **Above 4G Decoding** and **Resizable BAR** in the BIOS (on some
->   boards CSM must be off), and check that the NVIDIA Control Panel's System
->   Information shows Resizable BAR: Yes.
 > - Check your Windows version with `winver`: it must say 24H2 or newer.
-> - Without either, the game still runs, without the card pools and a little
+> - Update your graphics driver (NVIDIA 531.41 or newer is needed; use the latest).
+> - In the motherboard BIOS: boot in UEFI mode with **CSM off**, and turn on **Above 4G
+>   Decoding** and **Re-Size BAR Support**. An old motherboard BIOS may need an update
+>   to show these options.
+> - Check that the NVIDIA Control Panel's Help > System Information shows
+>   **Resizable BAR: Yes** (or GPU-Z shows Resizable BAR: Enabled).
+> - Still "No" on an **RTX 3060 Ti, 3070, 3080 or 3090**? Many of these cards, made
+>   before spring 2021, need a graphics card firmware (VBIOS) update before ReBar
+>   works: NVIDIA's
+>   [Resizable BAR Firmware Update Tool](https://nvidia.custhelp.com/app/answers/detail/a_id/5165)
+>   for Founders Edition cards, or your card maker's support page for its model
+>   (ASUS, MSI, Gigabyte, Zotac, EVGA, Palit, Gainward, Galax/KFA2, Inno3D...). Never
+>   flash firmware meant for another card. Laptops: ReBar depends on the laptop
+>   maker's BIOS updates.
+> - Without all of this, the game still runs, without the card pools and a little
 >   slower, and says so in a message box at start.
 
 > **No game files, code or assets are included.** You need your own legally
@@ -53,8 +67,9 @@ a zip with `victory.exe` and the rig launcher `Play-MyRig.cmd`. No game files.
 
 ## Requirements
 
-- **Windows 11 24H2 or newer with resizable BAR on** for the memory model (see
-  the note at the top); Windows 10 and older Windows 11 run without it.
+- **Windows 11 24H2 or newer, an RTX 30 series or newer card, and resizable BAR
+  on** for the memory model (see the note at the top). Windows 10, older
+  Windows 11 and RTX 20 / GTX 16 cards run without it.
 - A CPU with AVX2, 32 GB of RAM or more, an SSD.
 - An NVIDIA GeForce RTX card (RTX 20 or later: shader model 6.6 and mesh
   shaders) with a recent driver. GTX 10 and 16 cards do not work.
