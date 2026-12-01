@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         For low frame rates, stutters and long loads. Press F3 in the game for the frame rate panel.
-        **VIctory-SandBar only takes issues about its memory model**: problems that go away with the memory switches off ([docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off)), or work on that model. Anything else, [report it to VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/new/choose) after searching its open and closed issues.
+        If the problem goes away with one of the memory switches off ([docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off)), use the **Memory model problem** form instead and say which switch made the difference.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
   - type: textarea
     id: what

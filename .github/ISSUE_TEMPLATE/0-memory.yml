@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         VIctory-SandBar's own work is only its memory model ([docs/memory.md](../blob/main/docs/memory.md)). This form is for a problem that **goes away when one of its switches is off**: turn them off one at a time, as [docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off) shows, and say which one made the difference.
-        If the problem stays with all of them off, it is not SandBar's: [report it to VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/new/choose) after searching its open and closed issues.
+        If the problem stays with all of them off, report it with the form that fits it instead (crash, graphics, performance).
         Search the [open and closed issues](../issues?q=is%3Aissue) here first; if yours is there, add your logs to it instead.
   - type: textarea
     id: what

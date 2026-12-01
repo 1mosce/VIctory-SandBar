@@ -1,7 +1,4 @@
 blank_issues_enabled: true
-# VIctory-SandBar takes only issues about its memory model (docs/memory.md); everything else
-# belongs upstream, in trustno1-coder/VIctory-NVIDIA.
-contact_links:
-  - name: Everything else goes to VIctory-NVIDIA
-    url: https://github.com/trustno1-coder/VIctory-NVIDIA/issues/new/choose
-    about: Crashes, graphics, DLSS, frame generation, the F1 menu, input, launchers and every problem that stays with SandBar's memory switches off. Search its open and closed issues first.
+# Every issue about VIctory-SandBar is filed here, in its own repository: the forms cover crashes,
+# graphics, performance, features, test reports and the memory model (docs/memory.md). Questions
+# go to its Discussions.

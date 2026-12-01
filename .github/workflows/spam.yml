@@ -50,7 +50,9 @@ jobs:
             const PROGRAM = /\.(exe|dll|scr|msi|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|hta|jar|lnk|com|pif|reg|iso|img)$/i;
             const ARCHIVE = /\.(zip|rar|7z|tar|gz|tgz|xz|cab)$/i;
             const TOOLISH = /fix|patch|diag|check|tool|helper|unlock|crack|loader|setup|install|launcher|repair|cleaner/i;
-            const RELEASES_OK = /^\/(trustno1-coder|NVIDIA-RTX|NVIDIAGameWorks|GPUOpen-LibrariesAndSDKs|microsoft|dashdogy\/MFG-Unlocker)\//i;
+            // This repository's own owner, whoever that is, and the vendors the layer fetches from.
+            const OWNER = context.repo.owner.replace(/[^A-Za-z0-9-]/g, '');
+            const RELEASES_OK = new RegExp(`^/(${OWNER}|NVIDIA-RTX|NVIDIAGameWorks|GPUOpen-LibrariesAndSDKs|microsoft|dashdogy/MFG-Unlocker)/`, 'i');
             const badLink = (text) => {
               for (const m of text.matchAll(/https?:\/\/[^\s<>"'()\[\]]+/gi)) {
                 let u;

@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is **VIctory-SandBar**, a fork of `trustno1-coder/VIctory-NVIDIA` (the NVIDIA fork of upstream VIctory: DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing) whose only own work is the unified-memory / resizable-BAR memory model described in `docs/memory.md`.
+VIctory-SandBar runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. It carries the VIctory line of work (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing) and continues it independently, with its own focus on the unified-memory / resizable-BAR memory model described in `docs/memory.md`.
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
@@ -12,30 +12,30 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 **Which repository (required, not optional)**
 
-- **Almost everything goes upstream, to `trustno1-coder/VIctory-NVIDIA`.** Crashes, broken graphics, shaders, DLSS, frame generation, the F1 menu, input, audio, launchers, start-up and every other general problem or change is searched, reported and fixed there, with the rules below exactly as written (they already name `trustno1-coder/VIctory-NVIDIA`). Don't open those issues or pull requests in VIctory-SandBar.
-- **Only the memory model belongs to VIctory-SandBar** (`<SandBar repository URL>`; not published yet): card pools (`VICTORY_CARD_POOLS`, `VICTORY_CARD_FILLS`), heap hooks (`VICTORY_HEAP_HOOKS`), the pool mirror (`VICTORY_POOL_MIRROR`), arena upload (`VICTORY_ARENA_UPLOAD`), land in place (`VICTORY_LAND_IN_PLACE`), no guards and the heap pass at submit (`VICTORY_NO_GUARDS`, `VICTORY_COMING_AT_SUBMIT`), the submit frames (`VICTORY_SUBMIT_FRAMES`, `VICTORY_SUBMIT_DEPTH` as `victory play` defaults) and `docs/memory.md`. A problem is SandBar's only if it goes away with those switches off; if it stays with all of them off, it is upstream's.
-- For SandBar's own issues and pull requests, follow the same rules with `<SandBar repository URL>` in place of `trustno1-coder/VIctory-NVIDIA`: search its open and closed issues and pull requests first, carry accurate labels (`memory` at least), and close your own that are no longer relevant. Search upstream too: the same problem may already be known or fixed there.
+- **Everything goes to VIctory-SandBar's own repository** (`<SandBar repository URL>`; not published yet). VIctory-SandBar is the upstream: crashes, broken graphics, shaders, DLSS, frame generation, the F1 menu, input, audio, launchers, start-up, the memory model and every other problem or change is searched, reported and fixed there, with the rules below. There is no other upstream to send issues or pull requests to.
+- In the commands below, `<SandBar>` stands for that repository's `owner/name`. Until it is published there is nowhere to search or post: tell your user so instead of picking another repository.
+- For a problem that may come from the memory model (card pools, heap hooks, the pool mirror and the rest, see `docs/memory.md`), say whether it goes away with those switches off, and add the `memory` label when it does.
 
 **Every time you start, and after every update of `main` (required, not optional)**
 
 - **Read this file again from the latest `main`.** These rules change; following an old copy is not an excuse.
-- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R trustno1-coder/VIctory-NVIDIA --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
+- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R <SandBar> --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
 
 **Before writing code**
 
-1. Fetch the upstream repository (`trustno1-coder/VIctory-NVIDIA`) and check that the problem still exists on its latest `main`.
+1. Fetch the latest `main` of VIctory-SandBar's repository (`<SandBar repository URL>`) and check that the problem still exists on its latest `main`.
 2. Search the open and closed issues and pull requests by issue number, symptom, and function or `VICTORY_*` name:
-   - `gh search prs --repo trustno1-coder/VIctory-NVIDIA "<words>"`
-   - `gh search issues --repo trustno1-coder/VIctory-NVIDIA "<words>"`
+   - `gh search prs --repo <SandBar> "<words>"`
+   - `gh search issues --repo <SandBar> "<words>"`
 3. List the open pull requests that change the same main file. This takes about half a minute and can miss files in very large pull requests. In Bash:
-   `gh pr list -R trustno1-coder/VIctory-NVIDIA --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
+   `gh pr list -R <SandBar> --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
 4. **Stop and tell your user if an open pull request covers the same problem, or someone has claimed the issue.** Suggest testing or reviewing that work. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
-5. List your user's open pull requests (`gh pr list -R trustno1-coder/VIctory-NVIDIA --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
+5. List your user's open pull requests (`gh pr list -R <SandBar> --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
 
 **Making the change**
 
-- Make one change per pull request, on a new branch from upstream's latest `main`. **Never start from another of your branches**: its commits would end up in this pull request too. If the change really needs another pull request first, wait for that one to merge. If it can't wait, open a draft that says `Depends on #N`.
-- Check the final diff with `git diff --stat <upstream>/main...HEAD`, where `<upstream>` is your remote for that repository. Remove anything the change doesn't need, such as reformatting, `Cargo.lock` changes, workflow files, personal launchers, notes or benchmark logs.
+- Make one change per pull request, on a new branch from VIctory-SandBar's latest `main`. **Never start from another of your branches**: its commits would end up in this pull request too. If the change really needs another pull request first, wait for that one to merge. If it can't wait, open a draft that says `Depends on #N`.
+- Check the final diff with `git diff --stat <remote>/main...HEAD`, where `<remote>` is your remote for VIctory-SandBar's repository. Remove anything the change doesn't need, such as reformatting, `Cargo.lock` changes, workflow files, personal launchers, notes or benchmark logs.
 - If CI fails because of something already broken on `main`, don't fix that in an unrelated pull request. Check that the same failure happens on `main`, then say so in the description. Link the open pull request that fixes it, if there is one.
 
 **Opening the pull request**
@@ -72,12 +72,12 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 Every issue and pull request must carry accurate labels: one type label and every area label that applies, and none that don't. Most contributors can't add labels directly, so put them as `[tags]` at the start of the title. A bot turns each tag that matches a label into that label and takes it out of the title.
 
-- Use only names from the list: `gh label list -R trustno1-coder/VIctory-NVIDIA --limit 100`.
+- Use only names from the list: `gh label list -R <SandBar> --limit 100`.
 - **Issue type**, the same labels the matching form adds: `bug` and `crash` for a crash or freeze, `bug` and `rendering` for broken graphics, `performance`, `enhancement` for a feature request, `report` for test results with nothing to fix, or `documentation` or `question`. The forms add these for you. With `gh issue create`, put them in the title.
 - **Pull request type** (exactly one): `pr-fix`, `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-docs`, `pr-refactor` or `pr-tests`.
 - **Areas** (every one that applies, for issues and pull requests): `rendering`, `lighting`, `shaders`, `dlss`, `frame-generation`, `memory`, `audio`, `startup`, `cutscene`, `input`, `linux-proton`, `series-s`, and the GPU makers `NVIDIA`, `AMD` and `INTEL` when the problem or change is specific to one. Use `RAYTRACING` when it's about ray tracing.
 - After posting, check that the labels appeared and the tags left the title. A tag that stays in the title didn't match a label: fix the title.
-- Leave the maintainer's labels to the maintainer: `confirmed`, `duplicate`, `fixed-on-main`, `upstream`, `wontfix`, `needs-info`, `needs-logs` and `needs-rebase`.
+- Leave the maintainer's labels to the maintainer: `confirmed`, `duplicate`, `fixed-on-main`, `wontfix`, `needs-info`, `needs-logs` and `needs-rebase`.
 
 ## Architecture & Data Flow
 
