@@ -1,4 +1,4 @@
-# Removes scam posts: fake "GTA 6 PC port download" guides and "crash fix" downloads (malware),
+# Removes scam posts: fake "PC port download" guides and "crash fix" downloads (malware),
 # and the made-up "no viruses, just works" replies under them. A post is scored by the rules
 # below; 3 or more is removed. A download link (file-sharing hosts, programs, other
 # repositories' release downloads, attached "fix" archives) is removed on its own. The repository's owner, members and collaborators are never touched.

@@ -1592,7 +1592,7 @@ fn widens_exec(native: &NativeProgram) -> bool {
 const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 
 /// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
-/// and the submerged ones, GTA VI 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
 /// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
 /// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
 /// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).

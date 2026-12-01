@@ -1,4 +1,4 @@
-# One-click GTA VI on VIctory-SandBar: DLSS Super Resolution and frame
+# One-click start on VIctory-SandBar: DLSS Super Resolution and frame
 # generation (DLSS's on RTX 40 and later, AMD's FSR 3 on the cards before it).
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in the repository folder, else a search of every drive)
@@ -183,7 +183,7 @@ if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame ge
 
 # 4. Start (play-nvidia.ps1 builds target\release\victory.exe the first time).
 if (-not (Test-Path $victory)) { Write-Host 'First start: building the layer, a few minutes ...' }
-Write-Host "Starting GTA VI: $what"
+Write-Host "Starting the game: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
