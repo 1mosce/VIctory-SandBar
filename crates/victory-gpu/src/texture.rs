@@ -2635,6 +2635,10 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        #[cfg(windows)]
+        if crate::copycount::copies_on() {
+            crate::copycount::texture_changed(self.memory as u64, self.layout.size);
+        }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step

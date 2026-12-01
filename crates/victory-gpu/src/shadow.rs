@@ -6529,7 +6529,7 @@ impl Shadow {
                 // in: only the dwords that differ are written.
                 let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    let put = put_changed(start + at + first, &was[..n], &title[..n]);
+                    let put = self.put_landed("copy_back (hand_back, PC copy)", start + at + first, &was[..n], &title[..n]);
                     if put > 0 {
                         self.check_gpu_ro_merge(start + at + first, n, "copy_back");
                     }
@@ -6623,7 +6623,7 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
-        let put = put_changed(start + at, &was, title);
+        let put = self.put_landed("relay_merge (PC copy)", start + at, &was, title);
         if put > 0 {
             self.check_gpu_ro_merge(start + at, n, "relay_merge");
         }
@@ -7719,6 +7719,9 @@ impl Shadow {
                 }
             }
         });
+        if crate::copycount::copies_on() && echo_same + echo_diff != 0 {
+            crate::copycount::noted_landed("refresh: take_landed", self.landing_class(), from as u64, echo_same + echo_diff, echo_diff, echo_diff);
+        }
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
@@ -7845,6 +7848,48 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// What kind of copy this is, for the copy counter's landing split
+    /// (`crate::copycount::noted_landed`, `VICTORY_CARD_COPIES=1`).
+    pub(crate) fn landing_class(&self) -> crate::copycount::Held {
+        let kind = if self.place.is_some() {
+            if self.window { "placed window" } else { "placed" }
+        } else if !self.parts.is_empty() {
+            "split at a card pool front"
+        } else if self.window && self.mapped {
+            "window in card memory mapped"
+        } else if self.window {
+            if self.card.is_some() { "carded window" } else { "CPU window" }
+        } else if self.card.is_some() {
+            "carded copy"
+        } else if EXACT
+            .map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(self.start, self.len))
+            .is_some_and(|(s, _)| std::ptr::eq(Arc::as_ptr(s), self))
+        {
+            "exact view"
+        } else {
+            "CPU copy"
+        };
+        // (Not known yet: looked up, not kept, so nothing else changes.)
+        let wc = match self.wc.load(Ordering::Relaxed) {
+            0 => 1 + u8::from(is_write_combined(self.start, self.len)),
+            wc => wc,
+        };
+        (kind, self.len, wc)
+    }
+
+    /// [`put_changed`] of what a landing `path` merged, counted
+    /// ([`crate::copycount::noted_landed`]).
+    fn put_landed(&self, path: &'static str, at: usize, was: &[u8], now: &[u8]) -> usize {
+        if crate::copycount::copies_on() {
+            let (changed, pages) = crate::copycount::changed_of(at as u64, was, now);
+            crate::copycount::noted_landed(path, self.landing_class(), at as u64, now.len() as u64, changed, pages);
+        }
+        put_changed(at, was, now)
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords
@@ -8125,7 +8170,7 @@ impl Shadow {
                 *o = merged;
             }
             if differs != 0 {
-                written = put_changed(start + at, &was, title);
+                written = self.put_landed("card_merge", start + at, &was, title);
                 if written > 0 {
                     self.check_gpu_ro_merge(start + at, n, "card_merge");
                 }
@@ -8201,7 +8246,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        let put = put_changed(start + at, &was, title);
+        let put = self.put_landed("card_merge_relay", start + at, &was, title);
         if put > 0 {
             self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
         }

@@ -665,6 +665,7 @@ unsafe fn piece_at(
         });
         let Some(first) = differing.iter().position(|&d| d) else {
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+            counted(title, parts, take, false, copy, 0, 0);
             return 0;
         };
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
@@ -724,6 +725,12 @@ unsafe fn piece_at(
                 }
                 let s = span.get_or_insert((title + from, title + from + n));
                 s.1 = title + from + n;
+                // Through a view of ours: the title's own address is not
+                // touched by the landing, so it can be watched as well (the
+                // 1795 MiB pool lands this way; 2026-12-01).
+                if reads::on() {
+                    apart.push((title + from, n));
+                }
             } else if reads::on() {
                 apart.push((title + from, n));
             }
@@ -745,9 +752,31 @@ unsafe fn piece_at(
     count(stat::NEW_BLOCKS, blocks);
     count(stat::DWORDS, dwords);
     count(stat::MISSING, missing);
+    counted(title, parts, take, beside.is_some(), copy, dwords * 4, new_pages * PAGE as u64);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
     dwords * 4
+}
+
+/// The copy counter's landing split (`VICTORY_CARD_COPIES=1`,
+/// [`crate::copycount::noted_landed`]): a piece at `title` landed out of a
+/// copy in the card's memory (`take`) or the PC's, through a view of ours
+/// (`beside`) or the title's, `changed` bytes put as dwords, `pages` bytes
+/// in pages with a new byte.
+fn counted(title: usize, parts: &[(usize, usize)], take: bool, beside: bool, copy: *const crate::shadow::Shadow, changed: u64, pages: u64) {
+    if !crate::copycount::copies_on() {
+        return;
+    }
+    let path = match (take, beside) {
+        (true, true) => "land: card fetch, our view",
+        (true, false) => "land: card fetch, title's view",
+        (false, true) => "land: PC copy, our view",
+        (false, false) => "land: PC copy, title's view",
+    };
+    // SAFETY: the caller's copy, held for the landing (or none).
+    let held = unsafe { copy.as_ref() }.map_or(("-", 0, 0), crate::shadow::Shadow::landing_class);
+    let bytes = parts.iter().map(|p| (p.1 - p.0) as u64).sum();
+    crate::copycount::noted_landed(path, held, title as u64, bytes, changed, pages);
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title

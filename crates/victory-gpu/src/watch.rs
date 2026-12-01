@@ -121,6 +121,13 @@ pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The last asking's number (for the copy counter's test of the console's
+/// rule, `crate::copycount::rule_submitted`).
+#[cfg(windows)]
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }

@@ -7697,6 +7697,10 @@ fn read_backs(list: &HostList) {
             continue;
         }
         let from = buffer.data();
+        if crate::copycount::copies_on() {
+            let bytes = (rows * depth * row) as u64;
+            crate::copycount::noted_landed("read-back", ("read-back buffer", buffer.capacity(), 0), *at as u64, bytes, bytes, bytes);
+        }
         // SAFETY: a persistently mapped read-back buffer of ours, written by
         // the list that has run; the title's destination holds every row
         // (checked when the copy was recorded).
@@ -9395,6 +9399,11 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    #[cfg(windows)]
+                    if crate::copycount::copies_on() {
+                        let written: Vec<(usize, usize)> = flight.back.iter().flat_map(|(_, ranges)| ranges.iter().copied()).collect();
+                        crate::copycount::rule_told(flight.number, &written);
+                    }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -10533,6 +10542,20 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            #[cfg(windows)]
+            if crate::copycount::copies_on() {
+                let ranges: Vec<(usize, usize)> = runs
+                    .iter()
+                    .flat_map(|l| {
+                        l.deferred()
+                            .copies
+                            .iter()
+                            .filter_map(|s| if let Step::Refresh(_, at, len) = s { Some((*at, *len)) } else { None })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                crate::copycount::rule_submitted(this_submission, ranges);
+            }
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
@@ -10629,6 +10652,20 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            #[cfg(windows)]
+            if crate::copycount::copies_on() {
+                let ranges: Vec<(usize, usize)> = runs
+                    .iter()
+                    .flat_map(|l| {
+                        l.deferred()
+                            .copies
+                            .iter()
+                            .filter_map(|s| if let Step::Refresh(_, at, len) = s { Some((*at, *len)) } else { None })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                crate::copycount::rule_submitted(this_submission, ranges);
+            }
             let sent = Sent {
                 number: this_submission,
                 card,
