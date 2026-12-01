@@ -180,6 +180,29 @@ fn failed(why: &str) {
     *FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
 }
 
+/// The device said it offers no GPU upload heaps: card pools cannot be made
+/// on this PC as it is (Windows 10, resizable BAR off, an older driver), a
+/// known limit and not a fault to report.
+static UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device offers GPU upload heaps (`D3D12_OPTIONS16`'s
+/// `GPUUploadHeapSupported`); `None` when the runtime does not answer the
+/// question at all.
+fn upload_heaps_offered(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: writes `options` of the given size.
+    let answered = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32).is_ok()
+    };
+    answered.then(|| options.GPUUploadHeapSupported.as_bool())
+}
+
+/// Card pools give up before a try only when the device said no: a runtime
+/// that does not answer is tried as before (the heap's creation then says).
+fn gives_up_before_trying(offered: Option<bool>) -> bool {
+    offered == Some(false)
+}
+
 /// The issue form for memory-model problems, with a title filled in.
 const REPORT_URL: &str = "https://github.com/SandBar-developer/VIctory-SandBar/issues/new?template=0-memory.yml&title=%5Bmemory%5D%20Card%20pools%20(resizable%20BAR)%20not%20made";
 
@@ -200,14 +223,20 @@ pub fn report_if_unmade(size: u64) {
     let why = FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "unknown (see the log)".to_owned());
     tracing::warn!(why, "card pools: not made; the game goes on without them (told in a message box; VICTORY_CARD_POOLS_POPUP=0: not)");
     let log = std::env::var("VICTORY_LOG_FILE").unwrap_or_else(|_| r"%LOCALAPPDATA%\victory\logs (the newest victory-sandbar-play-*.log)".to_owned());
-    let text = report_text(&why, &crate::host::adapter_name(), &log);
+    // Not offered on this PC: told what it needs, with no report form.
+    let unsupported = UNSUPPORTED.load(Relaxed);
+    let gpu = crate::host::adapter_name();
+    let text = if unsupported { unsupported_text(&gpu) } else { report_text(&why, &gpu, &log) };
     let _ = std::thread::Builder::new().name("victory-card-pools-report".into()).spawn(move || {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+        };
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (text, caption) = (wide(&text), wide(REPORT_CAPTION));
+        let style = if unsupported { MB_OK | MB_ICONINFORMATION } else { MB_YESNO | MB_ICONWARNING };
         // SAFETY: NUL-terminated strings; no owner window.
-        let choice = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) };
-        if choice == IDYES {
+        let choice = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), style | MB_TOPMOST | MB_SETFOREGROUND) };
+        if !unsupported && choice == IDYES {
             let _ = std::process::Command::new("cmd").args(["/c", "start", "", REPORT_URL]).spawn();
         }
     });
@@ -236,6 +265,21 @@ fn report_text(why: &str, gpu: &str, log: &str) -> String {
          Press Ctrl+C now to copy this text, then choose Yes to open the report form and paste it there, \
          with the log file:\n{log}\n\n\
          Open the report form now?"
+    )
+}
+
+/// The message box's text when the device offers no GPU upload heaps: what
+/// card pools need, on which card (`gpu`), and how to stop the message.
+fn unsupported_text(gpu: &str) -> String {
+    format!(
+        "Card pools are off on this PC: its Windows and graphics driver do not offer GPU upload heaps \
+         (the graphics card's memory mapped for the CPU through resizable BAR), which card pools need.\n\n\
+         Graphics card: {gpu}\n\n\
+         They need a recent Windows 11 (24H2 or newer; Windows 10 does not have them), resizable BAR on in \
+         the BIOS, and a current graphics driver. Resizable BAR shown as on in the driver's control panel \
+         is not enough on Windows 10.\n\n\
+         The game keeps running without card pools (a little slower), and there is nothing to report. To \
+         stop this message, add the line VICTORY_CARD_POOLS=0 to %LOCALAPPDATA%\\victory\\victory-settings.txt."
     )
 }
 
@@ -487,6 +531,17 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
         return None;
     };
     let device = &host.device;
+    // Asked first: on Windows 10 the heap's creation only says "the parameter
+    // is incorrect" (0x80070057, issue #1), resizable BAR on or not.
+    if gives_up_before_trying(upload_heaps_offered(device)) {
+        tracing::warn!(
+            "card pools: the device offers no GPU upload heaps (D3D12_OPTIONS16 GPUUploadHeapSupported is false: they need a recent \
+             Windows 11, resizable BAR on and a current driver); made as always"
+        );
+        UNSUPPORTED.store(true, Relaxed);
+        failed("this PC's Windows and driver offer no GPU upload heaps (they need a recent Windows 11, resizable BAR on and a current driver)");
+        return None;
+    }
     let mut fillers = Vec::new();
     // Holds of tries that failed: kept, as the heaps are, so the next try's
     // hold and heap lie further on; let go at the end.
@@ -519,8 +574,14 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
         let (heap, buffer, at) = match made {
             Ok(made) => made,
             Err(e) => {
-                tracing::warn!(%e, "card pools: no heap in the card's memory mapped for the CPU (GPU upload heaps need a resizable BAR); made as always");
-                failed(&format!("no heap in the card's memory mapped for the CPU (GPU upload heaps need resizable BAR on): {e}"));
+                tracing::warn!(
+                    %e,
+                    "card pools: no heap in the card's memory mapped for the CPU (GPU upload heaps need resizable BAR on, a recent Windows 11 \
+                     and a current driver); made as always"
+                );
+                failed(&format!(
+                    "no heap in the card's memory mapped for the CPU (GPU upload heaps need resizable BAR on, a recent Windows 11 and a current driver): {e}"
+                ));
                 return None;
             }
         };
@@ -1133,7 +1194,7 @@ mod tests {
 /// where it sends the player.
 #[cfg(test)]
 mod report_tests {
-    use super::{REPORT_CAPTION, REPORT_URL, report_text, should_report};
+    use super::{REPORT_CAPTION, REPORT_URL, gives_up_before_trying, report_text, should_report, unsupported_text};
 
     const SIZE: u64 = 185 << 20;
 
@@ -1175,6 +1236,28 @@ mod report_tests {
         assert!(!text.lines().any(|l| l.starts_with(' ')), "an indented line: {text:?}");
         // the paragraphs: intro, what failed + card, what happens, how to report with the log, the question
         assert_eq!(text.split("\n\n").count(), 5, "{text:?}");
+    }
+
+    #[test]
+    fn given_up_before_a_try_only_when_the_device_says_no() {
+        // Windows 10, resizable BAR off or an older driver: no heap tried (issue #1)
+        assert!(gives_up_before_trying(Some(false)));
+        assert!(!gives_up_before_trying(Some(true)));
+        // a runtime that does not answer: tried as before
+        assert!(!gives_up_before_trying(None));
+    }
+
+    #[test]
+    fn the_unsupported_text_says_what_is_needed_and_asks_for_no_report() {
+        let text = unsupported_text("NVIDIA GeForce RTX 3060 Ti (8024 MB of its own memory)");
+        assert!(text.contains("Graphics card: NVIDIA GeForce RTX 3060 Ti (8024 MB of its own memory)\n"));
+        assert!(text.contains("Windows 11") && text.contains("Windows 10") && text.contains("resizable BAR"));
+        assert!(text.contains(r"VICTORY_CARD_POOLS=0 to %LOCALAPPDATA%\victory\victory-settings.txt"));
+        assert!(text.contains("nothing to report"));
+        assert!(!text.contains("report form") && !text.contains('?'));
+        assert!(!text.contains("  "), "double spaces: {text:?}");
+        assert!(!text.lines().any(|l| l.starts_with(' ')), "an indented line: {text:?}");
+        assert_eq!(text.split("\n\n").count(), 4, "{text:?}");
     }
 
     #[test]

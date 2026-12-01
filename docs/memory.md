@@ -85,9 +85,13 @@ is linked with `/HIGHENTROPYVA:NO` (`apps/victory/build.rs`). With it on, the
 driver's ranges lie above 2^40, outside the title's window, and card pools are
 not made (the log says so).
 
-Card pools need a resizable BAR and a driver that offers GPU upload heaps.
-Without them the log says `card pools: no heap in the card's memory mapped for
-the CPU` and the reservation is made as before.
+Card pools need a resizable BAR, a recent Windows 11 (24H2 or newer; Windows
+10 has no GPU upload heaps, resizable BAR on or not) and a driver that offers
+them. When the device says it offers none (`D3D12_OPTIONS16`), the log says
+`card pools: the device offers no GPU upload heaps`, a message box says what
+they need (with no report form: `VICTORY_CARD_POOLS=0` stops it), and the
+reservation is made as before. When the heap's creation fails anyway, the log
+says `card pools: no heap in the card's memory mapped for the CPU`.
 
 This is the idea the fork is named after: a stretch of memory between CPU and
 GPU that both reach directly.
@@ -399,8 +403,8 @@ model has now, so treat it as lightly tested.
 **Resizable BAR placement may be unstable.** Card pools put part of the game's
 memory in the card's memory through resizable BAR, at the address the game
 expects; that is new and has been tried on one card and driver. Card pools need
-resizable BAR on. If they cannot be made (resizable BAR off, or the placement
-fails), the game goes on without them, a little slower, and **a message box says
+resizable BAR on and a recent Windows 11. If they cannot be made (resizable
+BAR off, Windows 10, or the placement fails), the game goes on without them, a little slower, and **a message box says
 what failed**: press Ctrl+C in it to copy the text, then Yes to open the report
 form and paste it there with your log. `VICTORY_CARD_POOLS_POPUP=0` keeps the
 message in the log only.
