@@ -155,6 +155,12 @@ fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
     if !is_bink || address == 0 {
         return address;
     }
+    if name == "BinkRegisterFrameBuffers" {
+        if REGISTER.compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire).is_err_and(|bound| bound != address) {
+            return address;
+        }
+        return register_frame_buffers as *const () as usize;
+    }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
         return address;
     };
@@ -179,6 +185,87 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     // module comment).
     let original: Export = unsafe { std::mem::transmute::<usize, Export>(address) };
     original(movie, a, b, c)
+}
+
+/// The DLL's own `BinkRegisterFrameBuffers` (0 until bound).
+static REGISTER: AtomicUsize = AtomicUsize::new(0);
+/// Each movie's frame planes in the title's memory, as registered: start,
+/// bytes (marked generously: a plane's pitch times the tallest plane).
+static PLANES: Mutex<Option<HashMap<usize, Vec<(usize, usize)>>>> = Mutex::new(None);
+
+/// `BinkRegisterFrameBuffers(movie, buffers)`: the planes are read from the
+/// title's `BINKFRAMEBUFFERS` (its six header words, then frame sets of
+/// planes of a buffer pointer, an `Allocate` word and a pitch), then the DLL
+/// is called. Read defensively, as the layout is a Bink version's: a plane is
+/// a pointer at an 8-byte place with a plausible pitch after it. Marking too
+/// much costs a refresh; marking too little, a stale picture.
+extern "system" fn register_frame_buffers(movie: *mut Movie, buffers: usize, b: usize, c: usize) -> usize {
+    if !movie.is_null() && buffers != 0 {
+        // Read through the kernel: a span past the structure's end (a
+        // version with fewer planes) reads as zeros instead of faulting.
+        let mut bytes = vec![0u8; 24 + 4 * 5 * 24];
+        let mut got = 0usize;
+        // SAFETY: our own process; `bytes` takes what is read.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                buffers as *const _,
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                &mut got,
+            )
+        };
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default());
+        let (total, height) = (word(0), word(8).max(word(16)) as usize);
+        let mut planes = Vec::new();
+        if got >= 24 && (1..=4).contains(&total) && (1..=16_384).contains(&height) {
+            let span = (24 + total as usize * 5 * 24).min(got);
+            let mut at = 24;
+            while at + 16 <= span {
+                // A plane is the buffer's pointer, then its `Allocate` word
+                // and its pitch (read from the game's own registrations,
+                // 2026-12-01: five planes a frame set, 16 bytes each).
+                let pointer = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default()) as usize;
+                let pitch = word(at + 12) as usize;
+                if pointer > 0x10000 && pointer < 1 << 40 && (16..=65_536).contains(&pitch) {
+                    planes.push((pointer, pitch * height));
+                }
+                at += 8;
+            }
+            planes.sort_unstable();
+            planes.dedup();
+        }
+        // (The layout is a Bink version's: the first registrations are
+        // shown whole, to read it from.)
+        static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let words: Vec<String> = if SHOWN.fetch_add(1, Ordering::Relaxed) < 4 {
+            bytes[..got.min(bytes.len())].chunks(8).map(|c| format!("{:016x}", u64::from_le_bytes(c.try_into().unwrap_or_default()))).collect()
+        } else {
+            Vec::new()
+        };
+        tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
+            total,
+            height,
+            planes = planes.len(),
+            bytes = %words.join(" "),
+            "Bink frame buffers registered"
+        );
+        PLANES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(movie as usize, planes);
+    }
+    let address = REGISTER.load(Ordering::Acquire);
+    // SAFETY: bound only once its original is stored; two arguments, passed
+    // on in the first registers as the other wrappers do.
+    let original: Export = unsafe { std::mem::transmute::<usize, Export>(address) };
+    original(movie, buffers, b, c)
+}
+
+/// A frame of `movie` was decoded into its planes: they are written.
+fn frame_decoded(movie: *mut Movie) {
+    let planes = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.get(&(movie as usize)).cloned());
+    for (at, len) in planes.unwrap_or_default() {
+        victory_gpu::bink_frame_written(at, len);
+    }
 }
 
 fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
@@ -279,15 +366,33 @@ macro_rules! wrapper {
     };
 }
 
+/// [`wrapper`] of an export after which a frame is decoded into the planes
+/// (when `$done` says so of its result): they are reported written.
+macro_rules! decoding_wrapper {
+    ($name:ident, $i:literal, $skipped:expr, $done:expr) => {
+        extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+            if skipped(movie) {
+                return $skipped;
+            }
+            victory_gpu::streamline::note_bink_movie();
+            let got = forward($i, movie, a, b, c);
+            if ($done)(got) {
+                frame_decoded(movie);
+            }
+            got
+        }
+    };
+}
+
 // No waiting for the frame's time; nothing to skip; decoding done at once
 // (a started asynchronous decode is reported started and finished); no
 // advancing or seeking off the last frame.
 wrapper!(wait, 1, 0);
 wrapper!(should_skip, 2, 0);
-wrapper!(do_frame, 3, 0);
+decoding_wrapper!(do_frame, 3, 0, |_| true);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
-wrapper!(do_frame_async_wait, 6, 1);
+decoding_wrapper!(do_frame_async_wait, 6, 1, |done| done != 0);
 wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
 

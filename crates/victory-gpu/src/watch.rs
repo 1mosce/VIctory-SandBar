@@ -4426,10 +4426,22 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    written_by(if pages { "DirectStorage (pages)" } else { "DirectStorage (written)" }, at, len, pages);
+}
+
+/// The title's Bink DLL decoded a frame into its planes `[at, at + len)`
+/// (`victory-hle`'s `bink`, after `BinkDoFrame` / `BinkDoFrameAsyncWait`):
+/// written, as a DirectStorage write at an address is.
+pub fn bink_frame_written(at: usize, len: usize) {
+    written_by("Bink frames", at, len, false);
+}
+
+/// [`title_memory_written`], the channel named for the copy counter.
+fn written_by(_channel: &'static str, at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     #[cfg(windows)]
     if crate::copycount::copies_on() {
-        crate::copycount::noted_write(if pages { "DirectStorage (pages)" } else { "DirectStorage (written)" }, at as u64, len as u64);
+        crate::copycount::noted_write(_channel, at as u64, len as u64);
     }
     if len == 0 {
         return;
