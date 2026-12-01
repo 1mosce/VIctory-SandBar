@@ -1183,6 +1183,35 @@ fn rebuild_in_air(backs: &[Back]) {
     *IN_AIR.lock().unwrap_or_else(|e| e.into_inner()) = set;
 }
 
+/// The submission being prepared declares its shaders write `ranges` (title
+/// address, end) of the pool's mirror: the textures detiled from the mirror
+/// over them see a new notice now (`crate::cardpool::card_written`), so a
+/// later submission's refresh detiles them again, behind these writes on the
+/// queue. (Before, only the landing told, and without the copy-back nothing
+/// did: mirrored textures kept what they had, and flickered.)
+pub(crate) fn shaders_will_write(ranges: &[(usize, usize)]) {
+    if !pool_textures() {
+        return;
+    }
+    let mut set = BTreeMap::new();
+    for &(a, b) in ranges {
+        insert(&mut set, a, b);
+    }
+    for (a, b) in set {
+        crate::cardpool::card_written(a as u64, (b - a) as u64);
+    }
+}
+
+/// Whether what shaders write in the pool's mirror is copied back to title
+/// memory (`VICTORY_POOL_BACK=0`: not; on by default). Without it there is no
+/// scratch on the card (the before-copies, up to 512 MiB kept), no compare
+/// pass and no landing; title memory keeps its own bytes where shaders wrote
+/// the mirror, and the title's CPU writes are not sent over those ranges.
+pub(crate) fn back_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BACK").is_none_or(|v| v != "0"))
+}
+
 /// The bytes the pass compares a group and lands a record: a block.
 pub(crate) const BACK_BLOCK: usize = 256;
 
@@ -1565,7 +1594,9 @@ fn verify_land(upto: u64) {
 /// `[at, at + len)` of the pool is to be sent, but for what shaders were ever
 /// declared to write there (the card's: see [`land_backs`]).
 fn mark_cpu(made: &Made, at: usize, len: usize) {
-    let gpu = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
+    // (Without the copy-back nothing lands: title memory is older than the
+    // mirror wherever shaders were ever declared to write, for good.)
+    let gpu = if back_on() { IN_AIR.lock() } else { GPU_WRITTEN.lock() }.unwrap_or_else(|e| e.into_inner());
     let end = at + len;
     let mut from = at;
     let over: Vec<(usize, usize)> = gpu.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a, b)).collect();

@@ -209,6 +209,13 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
     if ranges.is_empty() {
         return None;
     }
+    // Textures detiled from the mirror (`VICTORY_POOL_MIRROR_TEXTURES`) over
+    // these ranges are detiled again by the submissions after this one,
+    // which run behind its writes.
+    crate::arena::mirror::shaders_will_write(&ranges);
+    if !crate::arena::mirror::back_on() {
+        return None;
+    }
     let t0 = std::time::Instant::now();
     let plan = crate::arena::mirror::back_plan(ranges);
     crate::arena::mirror::timed(2, t0);
