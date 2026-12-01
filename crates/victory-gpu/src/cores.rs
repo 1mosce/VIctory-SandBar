@@ -838,6 +838,42 @@ mod tests {
         assert_eq!(raised_priority(false, Some(1)), THREAD_PRIORITY_NORMAL);
     }
 
+    /// `VICTORY_THIN_CORES=other`'s halves (`split_from` with 8, as
+    /// `keep_translators_off_the_cache` asks): synthetic processors, each
+    /// physical core two logical processors in a row, the first `big` under a
+    /// cache of 96 MiB and the rest under one of 32 MiB.
+    #[test]
+    fn the_thin_cores_halves_are_found_from_8_logical_processors() {
+        let like = |n: u8| (0..n).map(|i| (256 + u32::from(i), 0u8, i, i / 2)).collect::<Vec<_>>();
+        let low = |n: u8| if n >= 64 { usize::MAX } else { (1usize << n) - 1 };
+        let two = |big: u8, all: u8| [(low(big), 96 << 20), (low(all) & !low(big), 32 << 20)];
+        let sizes = |h: Option<(Vec<u32>, Vec<u32>)>| h.map(|h| (h.0.len(), h.1.len()));
+        // a 7900X3D: 12 logical processors under the larger cache, 12 not
+        assert_eq!(sizes(split_from(&like(24), &two(12, 24), 8)), Some((12, 12)));
+        // a 9950X3D: 16 and 16
+        assert_eq!(sizes(split_from(&like(32), &two(16, 32), 8)), Some((16, 16)));
+        // the halves: the ids under the larger cache, and every other one
+        let (big, rest) = split_from(&like(24), &two(12, 24), 8).unwrap();
+        assert_eq!(big, (256..268).collect::<Vec<u32>>());
+        assert_eq!(rest, (268..280).collect::<Vec<u32>>());
+        // 8 of 16: just enough; 6 of 12: too few
+        assert_eq!(sizes(split_from(&like(16), &two(8, 16), 8)), Some((8, 8)));
+        assert_eq!(split_from(&like(12), &two(6, 12), 8), None);
+        // fewer under the larger cache than the rest: not halves
+        assert_eq!(split_from(&like(24), &two(8, 24), 8), None);
+        // one cache (a 7800X3D), or two of one size (a 9950X): nothing to tell apart
+        assert_eq!(split_from(&like(16), &[(low(16), 96 << 20)], 8), None);
+        assert_eq!(split_from(&like(32), &[(low(16), 32 << 20), (low(32) & !low(16), 32 << 20)], 8), None);
+        assert_eq!(split_from(&like(32), &[], 8), None);
+        // a processor with two kinds of cores is not split by cache
+        let mut hybrid = like(24);
+        hybrid[0].1 = 1;
+        assert_eq!(split_from(&hybrid, &two(12, 24), 8), None);
+        // `split`'s 16 is the same test with a higher bar
+        assert_eq!(split(&like(24), &two(12, 24)), None);
+        assert_eq!(split(&like(32), &two(16, 32)), split_from(&like(32), &two(16, 32), 16));
+    }
+
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none
     /// without), each through 4 MB of its own; prints their passes a second and one more thread's time for 256.
     #[test]
