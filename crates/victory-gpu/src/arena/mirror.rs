@@ -341,8 +341,14 @@ static POOL: OnceLock<Option<Made>> = OnceLock::new();
 fn pool_size() -> Option<usize> {
     static SIZE: OnceLock<Option<usize>> = OnceLock::new();
     *SIZE.get_or_init(|| {
-        std::env::var("VICTORY_POOL_MIRROR").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&mb| mb > 0).map(|mb| mb << 20)
+        std::env::var("VICTORY_POOL_MIRROR").ok().as_deref().and_then(pool_bytes)
     })
+}
+
+/// [`pool_size`]'s reading of `VICTORY_POOL_MIRROR` (MiB), without the
+/// environment: its bytes, `None` for 0 or not a number.
+fn pool_bytes(v: &str) -> Option<usize> {
+    v.trim().parse::<usize>().ok().filter(|&mb| mb > 0).map(|mb| mb << 20)
 }
 
 /// Whether title address `at` lies in the pool's mirror.
@@ -383,7 +389,7 @@ pub(crate) fn skips_refresh(at: usize, len: usize) -> bool {
     let Some(made) = POOL.get().and_then(Option::as_ref) else {
         return false;
     };
-    if at < made.at || at + len > made.at + made.len {
+    if !lies_in(at, len, made.at, made.len) {
         return false;
     }
     COUNTS[26].fetch_add(1, Relaxed);
@@ -394,12 +400,24 @@ pub(crate) fn skips_refresh(at: usize, len: usize) -> bool {
 /// The write watch made `[from, to)` read-only (a guard): its bytes in the
 /// pool (28) and elsewhere (29) counted.
 pub(crate) fn guarded_blocks(from: usize, to: usize) {
-    let (pool, len) = match POOL.get().and_then(Option::as_ref) {
-        Some(m) => (to.min(m.at + m.len).saturating_sub(from.max(m.at)), to - from),
-        None => (0, to - from),
-    };
+    let (pool, len) = (pool_share(from, to, POOL.get().and_then(Option::as_ref).map(|m| (m.at, m.len))), to - from);
     COUNTS[28].fetch_add(pool as u64, Relaxed);
     COUNTS[29].fetch_add((len - pool) as u64, Relaxed);
+}
+
+/// Whether `[at, at + len)` lies whole in the `pool_len` bytes at `pool`
+/// ([`skips_refresh`]).
+fn lies_in(at: usize, len: usize, pool: usize, pool_len: usize) -> bool {
+    !(at < pool || at + len > pool + pool_len)
+}
+
+/// The bytes of `[from, to)` in the pool's mirror (`pool`: its address and
+/// bytes, if made), for [`guarded_blocks`]: the rest lie elsewhere.
+fn pool_share(from: usize, to: usize, pool: Option<(usize, usize)>) -> usize {
+    match pool {
+        Some((at, len)) => to.min(at + len).saturating_sub(from.max(at)),
+        None => 0,
+    }
 }
 
 /// The refreshes elsewhere that copied, by 64 MiB of address: refreshes,
@@ -947,12 +965,27 @@ pub(crate) fn join(set: &mut BTreeMap<usize, usize>, from: usize, to: usize) {
     let Some(made) = POOL.get().and_then(Option::as_ref) else {
         return;
     };
-    let (from, to) = (from.max(made.at), to.min(made.at + made.len));
+    join_in(set, made.at, made.len, from, to);
+}
+
+/// `[from, to)` cut to the `len` bytes of the pool at `pool` and widened to
+/// [`BACK_BLOCK`] from the pool's start (not past its end); `None` if
+/// nothing of it lies in the pool.
+fn widened(pool: usize, len: usize, from: usize, to: usize) -> Option<(usize, usize)> {
+    let (from, to) = (from.max(pool), to.min(pool + len));
     if from >= to {
-        return;
+        return None;
     }
-    let from = made.at + (from - made.at) / BACK_BLOCK * BACK_BLOCK;
-    let to = (made.at + (to - made.at).div_ceil(BACK_BLOCK) * BACK_BLOCK).min(made.at + made.len);
+    let from = pool + (from - pool) / BACK_BLOCK * BACK_BLOCK;
+    let to = (pool + (to - pool).div_ceil(BACK_BLOCK) * BACK_BLOCK).min(pool + len);
+    Some((from, to))
+}
+
+/// [`join`] over the `len` bytes of the pool at `pool`.
+fn join_in(set: &mut BTreeMap<usize, usize>, pool: usize, len: usize, from: usize, to: usize) {
+    let Some((from, to)) = widened(pool, len, from, to) else {
+        return;
+    };
     // (Inside one already: the common case, one look.)
     if set.range(..=from).next_back().is_some_and(|(_, &end)| end >= to) {
         return;
@@ -1081,16 +1114,14 @@ fn sweep_pool() {
     // asked with it): the write watch's pages (of 64 KiB, by number) written
     // since they were last sent. (Its sent mark is the one of the page's
     // first 4 KiB in the pool.)
-    const BLOCK: usize = crate::watch::PAGE;
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     if let Some((now, written)) = crate::watch::ahead_written(made.at, made.at + made.len) {
         made.asked.store(now, SeqCst);
         for (block, w) in written {
-            let (from, to) = ((block * BLOCK).max(made.at), (block * BLOCK + BLOCK).min(made.at + made.len));
-            if from >= to {
+            let Some((from, to, page)) = pool_part_of_block(block, made.at, made.len) else {
                 continue;
-            }
-            let Some(sent) = made.sent.get((from - made.at) / 4096) else {
+            };
+            let Some(sent) = made.sent.get(page) else {
                 continue;
             };
             if w > sent.load(Relaxed) {
@@ -1110,6 +1141,16 @@ fn sweep_pool() {
         }
     }
     COUNTS[SWEEP_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The part of the write watch's `block` (64 KiB, by number: its
+/// [`crate::watch::PAGE`]) in the `len` bytes of the pool at `pool`, as
+/// (from, to), with the 4 KiB page of the pool its sent mark is kept by (the
+/// part's first); `None` if none of the block lies there ([`sweep_pool`]).
+fn pool_part_of_block(block: usize, pool: usize, len: usize) -> Option<(usize, usize, usize)> {
+    const BLOCK: usize = crate::watch::PAGE;
+    let (from, to) = ((block * BLOCK).max(pool), (block * BLOCK + BLOCK).min(pool + len));
+    (from < to).then(|| (from, to, (from - pool) / 4096))
 }
 
 /// What shaders may write in the pool's mirror, as declared (for [`line`]).
@@ -1174,13 +1215,19 @@ static IN_AIR: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 /// [`IN_AIR`] made again from `backs`.
 fn rebuild_in_air(backs: &[Back]) {
+    let set = in_air_of(backs);
+    *IN_AIR.lock().unwrap_or_else(|e| e.into_inner()) = set;
+}
+
+/// The ranges `backs` cover, merged ([`rebuild_in_air`]).
+fn in_air_of(backs: &[Back]) -> BTreeMap<usize, usize> {
     let mut set = BTreeMap::new();
     for back in backs {
         for &(title, len, _) in &back.items {
             insert(&mut set, title, title + len);
         }
     }
-    *IN_AIR.lock().unwrap_or_else(|e| e.into_inner()) = set;
+    set
 }
 
 /// The submission being prepared declares its shaders write `ranges` (title
@@ -1209,7 +1256,12 @@ pub(crate) fn shaders_will_write(ranges: &[(usize, usize)]) {
 /// the mirror, and the title's CPU writes are not sent over those ranges.
 pub(crate) fn back_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| back_on_by(std::env::var_os("VICTORY_POOL_BACK").as_deref()))
+}
+
+/// [`back_on`] for a value of `VICTORY_POOL_BACK`: on unless it is `0`.
+fn back_on_by(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_none_or(|v| v != "0")
 }
 
 /// The bytes the pass compares a group and lands a record: a block.
@@ -1247,19 +1299,35 @@ pub(crate) fn take_pool_writes() -> Vec<(usize, usize)> {
 /// write in the pool's mirror, widened to [`BACK_BLOCK`], merged and cut at
 /// the windows' edges: title address, bytes, the window's buffer, the offset
 /// in it, and its card address there.
-pub(crate) fn back_plan(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize, ID3D12Resource, u64, u64)> {
+pub(crate) fn back_plan(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize, ID3D12Resource, u64, u64)> {
     let Some(made) = POOL.get().and_then(Option::as_ref) else {
         return Vec::new();
     };
+    let pieces = back_pieces(made.at, made.len, ranges);
+    let mut out = Vec::with_capacity(pieces.len());
+    for (a, end) in pieces {
+        // (Only what lies in tiles with memory: the rest of a range no
+        // copy over the mirror holds.)
+        if let Some((window, offset)) = made.window_of(a)
+            && made.is_committed((a - made.at) / TILE)
+        {
+            out.push((a, end - a, window.buffer.clone(), offset, window.gpu + offset));
+        }
+    }
+    out
+}
+
+/// [`back_plan`]'s ranges over the `len` bytes of the pool at `pool`:
+/// `ranges` ([`widened`]) sorted and merged where they touch or overlap,
+/// then cut at the [`WINDOW`] edges from the pool's start, as (title
+/// address, end).
+fn back_pieces(pool: usize, len: usize, mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
     let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (a, b) in ranges {
-        let (a, b) = (a.max(made.at), b.min(made.at + made.len));
-        if a >= b {
+        let Some((a, b)) = widened(pool, len, a, b) else {
             continue;
-        }
-        let a = made.at + (a - made.at) / BACK_BLOCK * BACK_BLOCK;
-        let b = (made.at + (b - made.at).div_ceil(BACK_BLOCK) * BACK_BLOCK).min(made.at + made.len);
+        };
         match joined.last_mut() {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
@@ -1268,14 +1336,8 @@ pub(crate) fn back_plan(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize, I
     let mut out = Vec::with_capacity(joined.len());
     for (mut a, b) in joined {
         while a < b {
-            let end = b.min(made.at + ((a - made.at) / WINDOW + 1) * WINDOW);
-            // (Only what lies in tiles with memory: the rest of a range no
-            // copy over the mirror holds.)
-            if let Some((window, offset)) = made.window_of(a)
-                && made.is_committed((a - made.at) / TILE)
-            {
-                out.push((a, end - a, window.buffer.clone(), offset, window.gpu + offset));
-            }
+            let end = b.min(pool + ((a - pool) / WINDOW + 1) * WINDOW);
+            out.push((a, end));
             a = end;
         }
     }
@@ -1597,19 +1659,29 @@ fn mark_cpu(made: &Made, at: usize, len: usize) {
     // (Without the copy-back nothing lands: title memory is older than the
     // mirror wherever shaders were ever declared to write, for good.)
     let gpu = if back_on() { IN_AIR.lock() } else { GPU_WRITTEN.lock() }.unwrap_or_else(|e| e.into_inner());
-    let end = at + len;
-    let mut from = at;
-    let over: Vec<(usize, usize)> = gpu.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a, b)).collect();
+    let send = outside(&gpu, at, at + len);
     drop(gpu);
+    for (from, to) in send {
+        mark(made, from, to - from);
+    }
+}
+
+/// The parts of `[at, end)` no range of `set` covers, in order, as (from,
+/// to) ([`mark_cpu`]).
+fn outside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut from = at;
+    let over: Vec<(usize, usize)> = set.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a, b)).collect();
+    let mut out = Vec::new();
     for (a, b) in over.into_iter().rev() {
         if a > from {
-            mark(made, from, a - from);
+            out.push((from, a));
         }
         from = from.max(b);
     }
     if from < end {
-        mark(made, from, end - from);
+        out.push((from, end));
     }
+    out
 }
 
 /// The ranges to send, taken (cut at the windows' edges): title address,
@@ -1770,5 +1842,171 @@ mod tests {
         made_bits[1].store(u64::MAX, SeqCst);
         assert_eq!(runs(&made_bits, 0, 192), [(1, 4), (63, 128), (130, 131)]);
         assert_eq!(runs(&made_bits, 64, 100), [(64, 100)]);
+    }
+
+    #[test]
+    fn a_range_over_several_swallows_them_all() {
+        let mut set = BTreeMap::new();
+        for (a, b) in [(10, 20), (30, 40), (50, 60), (100, 110)] {
+            insert(&mut set, a, b);
+        }
+        insert(&mut set, 15, 55);
+        assert_eq!(set.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(10, 60), (100, 110)]);
+        // inside one already: nothing changes
+        insert(&mut set, 20, 30);
+        assert_eq!(set.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(10, 60), (100, 110)]);
+        assert!(!meets(&BTreeMap::new(), 0, usize::MAX));
+        assert!(meets(&set, 59, 60) && !meets(&set, 60, 100) && meets(&set, 0, 11));
+    }
+
+    /// The pool's mirror at `POOL` (not on 1 GiB, so the windows are counted
+    /// from the pool's start), the Series X profile's size.
+    const POOL: usize = 0x1_2340_0000;
+    const LEN: usize = 2199 << 20;
+
+    #[test]
+    fn the_pool_mirrors_size_is_read_in_mib() {
+        assert_eq!(pool_bytes("1277"), Some(1277 << 20));
+        assert_eq!(pool_bytes(" 2199 "), Some(2199 << 20));
+        for v in ["0", "", "-1", "1.5", "on"] {
+            assert_eq!(pool_bytes(v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_back_is_on_unless_switched_off_with_0() {
+        use std::ffi::OsStr;
+        assert!(back_on_by(None));
+        assert!(!back_on_by(Some(OsStr::new("0"))));
+        for v in ["1", "", "00", " 0", "off"] {
+            assert!(back_on_by(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_is_left_out_only_whole_in_the_pool() {
+        assert!(lies_in(POOL, LEN, POOL, LEN));
+        assert!(lies_in(POOL + 4096, 4096, POOL, LEN));
+        assert!(lies_in(POOL + LEN - 1, 1, POOL, LEN));
+        assert!(!lies_in(POOL + LEN - 1, 2, POOL, LEN), "past the end");
+        assert!(!lies_in(POOL - 1, 2, POOL, LEN), "before the start");
+        assert!(!lies_in(POOL + LEN, 1, POOL, LEN));
+    }
+
+    #[test]
+    fn guarded_bytes_are_split_between_the_pool_and_elsewhere() {
+        let pool = Some((POOL, LEN));
+        assert_eq!(pool_share(POOL, POOL + 0x1_0000, None), 0, "no pool: all elsewhere");
+        assert_eq!(pool_share(POOL, POOL + 0x1_0000, pool), 0x1_0000);
+        assert_eq!(pool_share(POOL - 0x1_0000, POOL + 0x1_0000, pool), 0x1_0000, "over its start");
+        assert_eq!(pool_share(POOL + LEN - 0x1_0000, POOL + LEN + 0x2_0000, pool), 0x1_0000, "over its end");
+        assert_eq!(pool_share(POOL - 0x1_0000, POOL + LEN + 0x1_0000, pool), LEN, "over all of it");
+        assert_eq!(pool_share(POOL - 0x2_0000, POOL - 0x1_0000, pool), 0, "before");
+        assert_eq!(pool_share(POOL + LEN, POOL + LEN + 0x1_0000, pool), 0, "behind");
+    }
+
+    #[test]
+    fn shader_writes_are_widened_to_blocks_of_the_pool_and_cut_to_it() {
+        let b = BACK_BLOCK;
+        assert_eq!(widened(POOL, LEN, POOL + 1, POOL + 2), Some((POOL, POOL + b)));
+        assert_eq!(widened(POOL, LEN, POOL + b, POOL + 2 * b), Some((POOL + b, POOL + 2 * b)));
+        assert_eq!(widened(POOL, LEN, POOL + b - 1, POOL + b + 1), Some((POOL, POOL + 2 * b)));
+        assert_eq!(widened(POOL, LEN, POOL - 100, POOL + 10), Some((POOL, POOL + b)), "cut at the start");
+        assert_eq!(widened(POOL, LEN, POOL + LEN - 10, POOL + LEN + 1000), Some((POOL + LEN - b, POOL + LEN)), "cut at the end");
+        // a pool whose size is not on blocks: never past its end
+        assert_eq!(widened(POOL, 1000, POOL + 900, POOL + 950), Some((POOL + 768, POOL + 1000)));
+        assert_eq!(widened(POOL, LEN, POOL - 10, POOL), None);
+        assert_eq!(widened(POOL, LEN, POOL + LEN, POOL + LEN + 5), None);
+        assert_eq!(widened(POOL, LEN, POOL + 5, POOL + 5), None, "empty");
+    }
+
+    #[test]
+    fn shader_writes_are_joined_into_a_lists_ranges() {
+        let b = BACK_BLOCK;
+        let list = |set: &BTreeMap<usize, usize>| set.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>();
+        let mut set = BTreeMap::new();
+        join_in(&mut set, POOL, LEN, POOL + 10, POOL + 4 * b);
+        assert_eq!(list(&set), [(POOL, POOL + 4 * b)]);
+        // inside one already
+        join_in(&mut set, POOL, LEN, POOL + b + 3, POOL + 2 * b);
+        assert_eq!(list(&set), [(POOL, POOL + 4 * b)]);
+        // touching once widened: joined
+        join_in(&mut set, POOL, LEN, POOL + 4 * b + 10, POOL + 4 * b + 20);
+        assert_eq!(list(&set), [(POOL, POOL + 5 * b)]);
+        // apart
+        join_in(&mut set, POOL, LEN, POOL + 100 * b, POOL + 100 * b + 1);
+        assert_eq!(list(&set), [(POOL, POOL + 5 * b), (POOL + 100 * b, POOL + 101 * b)]);
+        // outside the pool: nothing
+        join_in(&mut set, POOL, LEN, POOL - 4 * b, POOL);
+        join_in(&mut set, POOL, LEN, POOL + LEN, POOL + LEN + b);
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn the_copy_backs_ranges_are_merged_and_cut_at_the_windows() {
+        let b = BACK_BLOCK;
+        // unsorted; overlapping, touching once widened, apart, and outside
+        let pieces = back_pieces(
+            POOL,
+            LEN,
+            vec![(POOL + 300, POOL + 400), (POOL + 10, POOL + 20), (POOL + 10 * b, POOL + 11 * b), (POOL - 100, POOL - 10), (POOL + 15, POOL + 30)],
+        );
+        assert_eq!(pieces, [(POOL, POOL + 2 * b), (POOL + 10 * b, POOL + 11 * b)]);
+        // across a window's edge (counted from the pool's start): two pieces
+        let edge = POOL + WINDOW;
+        assert_eq!(back_pieces(POOL, LEN, vec![(edge - b, edge + b)]), [(edge - b, edge), (edge, edge + b)]);
+        // all of it: a piece a window, the last to the pool's end
+        assert_eq!(
+            back_pieces(POOL, LEN, vec![(0, usize::MAX)]),
+            [(POOL, POOL + WINDOW), (POOL + WINDOW, POOL + 2 * WINDOW), (POOL + 2 * WINDOW, POOL + LEN)]
+        );
+        assert!(back_pieces(POOL, LEN, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn what_flights_in_the_air_write_is_their_ranges_merged() {
+        let back = |items: Vec<(usize, usize, usize)>| Back { number: 1, _keep: Box::new(()), data: 0, cap: 0, items };
+        assert!(in_air_of(&[]).is_empty());
+        let backs = [back(vec![(100, 50, 0), (300, 100, 50)]), back(vec![(140, 40, 0)]), back(Vec::new())];
+        assert_eq!(in_air_of(&backs).into_iter().collect::<Vec<_>>(), [(100, 180), (300, 400)]);
+    }
+
+    #[test]
+    fn the_titles_writes_are_sent_around_what_shaders_write() {
+        let mut set = BTreeMap::new();
+        insert(&mut set, 100, 200);
+        insert(&mut set, 300, 400);
+        assert_eq!(outside(&set, 0, 500), [(0, 100), (200, 300), (400, 500)]);
+        assert_eq!(outside(&set, 150, 350), [(200, 300)]);
+        assert_eq!(outside(&set, 100, 200), []);
+        assert_eq!(outside(&set, 120, 180), [], "inside one");
+        assert_eq!(outside(&set, 50, 100), [(50, 100)], "ending where one begins");
+        assert_eq!(outside(&set, 400, 450), [(400, 450)], "beginning where one ends");
+        assert_eq!(outside(&BTreeMap::new(), 5, 10), [(5, 10)]);
+    }
+
+    /// The write watch's pages are 64 KiB blocks by number; the pool's sent
+    /// marks are kept a 4 KiB page each. A block's mark is its first page in
+    /// the pool's (block 1 of the pool is page 16, not 1: they were mixed up
+    /// once).
+    #[test]
+    fn a_written_block_is_its_part_of_the_pool_and_its_first_4_kib_page() {
+        const BLOCK: usize = crate::watch::PAGE;
+        assert_eq!(BLOCK, 64 << 10);
+        let first = POOL / BLOCK;
+        assert_eq!(pool_part_of_block(first, POOL, LEN), Some((POOL, POOL + BLOCK, 0)));
+        assert_eq!(pool_part_of_block(first + 1, POOL, LEN), Some((POOL + BLOCK, POOL + 2 * BLOCK, 16)));
+        let last = (POOL + LEN) / BLOCK - 1;
+        assert_eq!(pool_part_of_block(last, POOL, LEN), Some((POOL + LEN - BLOCK, POOL + LEN, (LEN - BLOCK) / 4096)));
+        // every page index is inside the pool's marks (one per 4 KiB)
+        assert!((LEN - BLOCK) / 4096 < LEN.div_ceil(4096));
+        assert_eq!(pool_part_of_block(first - 1, POOL, LEN), None);
+        assert_eq!(pool_part_of_block(last + 1, POOL, LEN), None);
+        // a pool not on 64 KiB: its first and last blocks are parts
+        let (at, len) = (0x4000_3000, 0x2_0000);
+        assert_eq!(pool_part_of_block(0x4000, at, len), Some((at, 0x4001_0000, 0)));
+        assert_eq!(pool_part_of_block(0x4001, at, len), Some((0x4001_0000, 0x4002_0000, 13)));
+        assert_eq!(pool_part_of_block(0x4002, at, len), Some((0x4002_0000, 0x4002_3000, 29)));
+        assert_eq!(pool_part_of_block(0x4003, at, len), None);
     }
 }
