@@ -9,6 +9,21 @@ copied there every frame.
 
 ![Before and after: where the title's memory lives and what is copied](docs/images/memory-model.png)
 
+> [!IMPORTANT]
+> **Requires Windows 11 version 24H2 or newer, with resizable BAR enabled.**
+>
+> SandBar's memory model puts the title's memory in the card's memory through
+> resizable BAR ("ReBar"), using Direct3D 12 GPU upload heaps. Those exist only
+> on Windows 11 24H2 and newer. Windows 10 and Windows 11 23H2 or older do not
+> have them, even with ReBar on.
+>
+> - Turn on **Above 4G Decoding** and **Resizable BAR** in the BIOS (on some
+>   boards CSM must be off), and check that the NVIDIA Control Panel's System
+>   Information shows Resizable BAR: Yes.
+> - Check your Windows version with `winver`: it must say 24H2 or newer.
+> - Without either, the game still runs, without the card pools and a little
+>   slower, and says so in a message box at start.
+
 > **No game files, code or assets are included.** You need your own legally
 > obtained copy of the title. Not affiliated with or endorsed by the title's
 > developer or publisher, nor by NVIDIA. See
@@ -38,12 +53,11 @@ a zip with `victory.exe` and the rig launcher `Play-MyRig.cmd`. No game files.
 
 ## Requirements
 
-- Windows 10 or 11, a CPU with AVX2, 32 GB of RAM or more, an SSD.
+- **Windows 11 24H2 or newer with resizable BAR on** for the memory model (see
+  the note at the top); Windows 10 and older Windows 11 run without it.
+- A CPU with AVX2, 32 GB of RAM or more, an SSD.
 - An NVIDIA GeForce RTX card (RTX 20 or later: shader model 6.6 and mesh
   shaders) with a recent driver. GTX 10 and 16 cards do not work.
-- Resizable BAR on and a recent Windows 11 (24H2 or newer), for the card
-  pools: Windows 10 has no GPU upload heaps. Without them the game still
-  runs, a little slower.
 - Frame generation: DLSS on RTX 40 and 50, FSR 3 (2x) on RTX 20 and 30
   ([docs/dlss.md](docs/dlss.md#frame-generation-what-your-card-supports)).
 - The Series X profile fills a 10 GB card; on 8 GB, use Series S.
