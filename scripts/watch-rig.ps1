@@ -89,7 +89,7 @@ while ((Get-Date) -lt $deadline) {
     $wasPreloading = $preloading
 
     # --- the newest play log since the watch began
-    $newest = Get-ChildItem $logsDir -Filter 'victory-nvidia-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
+    $newest = Get-ChildItem $logsDir -Filter 'victory-sandbar-play-*.log' | Where-Object { $_.LastWriteTime -ge $since } | Sort-Object LastWriteTime | Select-Object -Last 1
     if ($newest -and $newest.FullName -ne $s.Log) {
         if ($s.Log) { Emit "new run log $($newest.Name): the game restarted (warm-up restart or F1 menu)" }
         $s.Log = $newest.FullName; $s.Offset = 0; $s.Logs++; $partial = ''; $s.Suspended = $false

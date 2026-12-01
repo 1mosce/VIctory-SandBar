@@ -698,7 +698,7 @@ function Read-PreloadChoice([string]$question) {
 # -Summary: no start
 # ---------------------------------------------------------------------------------------------------------------
 if ($Summary) {
-    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
+    $path = if ($Log) { $Log } else { Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-sandbar*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName }
     if (-not $path) { Write-Host "No run logs in $(Join-Path $vhome 'logs')."; return }
     Show-RunSummary (Get-RunSummary $path)
     if (Test-Path -LiteralPath $runsFile) { Write-Host ''; Write-Host "Earlier runs: $runsFile (-Compare compares them)" }
@@ -843,7 +843,7 @@ $watchScript = {
             # this process's log shows frames being presented, and some seconds after that.
             if ($MakeBorderless -and -not $st.Done) {
                 if (-not $st.FramesAt) {
-                    $own = Get-ChildItem $LogsDir -Filter "victory-nvidia-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
+                    $own = Get-ChildItem $LogsDir -Filter "victory-sandbar-play-*-$($p.Id).log" -ErrorAction SilentlyContinue | Select-Object -First 1
                     if ($own -and (Select-String -LiteralPath $own.FullName -Pattern 'frame times:' -SimpleMatch -List -ErrorAction SilentlyContinue)) { $st.FramesAt = Get-Date }
                 }
                 $h = $p.MainWindowHandle
@@ -927,7 +927,7 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-nvidia-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'victory-sandbar-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s

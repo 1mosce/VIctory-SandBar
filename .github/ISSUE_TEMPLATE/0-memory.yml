@@ -57,7 +57,7 @@ body:
       label: Logs
       description: |
         Drag both files into this box, from the run with the problem. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
-        1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
+        1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-sandbar-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
         2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if there is one from that run.
     validations:
       required: true

@@ -637,6 +637,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             "1080to1440" => set("VICTORY_RENDER_1080P", "1"),
             _ => {}
         }
+        // The memory model's sizes on the Series X profile, as its title asks
+        // for them (runs of 2026-11-30, 1440p and 4K alike): its write-combined
+        // GPU pool is 2199 MiB, not the Series S's 1277; the 185 MiB split
+        // reservation (VICTORY_CARD_POOLS) is the same size on both.
+        set("VICTORY_POOL_MIRROR", "2199");
     }
     let (mut dlss_on, mut framegen_x) = (false, None);
     if pc_fsr {
@@ -768,8 +773,8 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
 }
 
 /// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
-/// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
-const LOG_PREFIX: &str = "victory-nvidia-play-";
+/// are `victory-sandbar-<date>-<time>.log`, kept apart from these).
+const LOG_PREFIX: &str = "victory-sandbar-play-";
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
 fn fetch(to: &Path) -> Result<()> {
@@ -1932,10 +1937,12 @@ mod tests {
         let dir = Path::new(r"C:\nvidia");
         let (s, series_s) = settings(&options(), &[], Some(dir));
         assert!(!series_s);
-        for (k, v) in SETTINGS {
+        // (The pool mirror takes the Series X profile's pool size.)
+        for (k, v) in SETTINGS.iter().filter(|(k, _)| *k != "VICTORY_POOL_MIRROR") {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
         let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!(get("VICTORY_POOL_MIRROR"), Some("2199"));
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("VICTORY_STREAMLINE_DIR"), Some(r"C:\nvidia"));
@@ -2091,6 +2098,8 @@ mod tests {
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("626"));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("balanced"));
+        // the Series S profile's pool size for the mirror
+        assert_eq!(get(&s, "VICTORY_POOL_MIRROR").as_deref(), Some("1277"));
         // 540 with DLSS: its performance mode, whatever the DLSS line held
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
