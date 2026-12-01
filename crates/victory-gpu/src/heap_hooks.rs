@@ -586,17 +586,73 @@ pub(crate) fn tell_watch() {
     }
     let (base, len) = heap();
     let told = CELLS.told.load(Acquire);
+    let slots = CELLS.slots.load(Acquire);
     if len == 0 || told.is_null() {
         return;
     }
+    let count = len / SLOT;
     for block in 0..len.div_ceil(BLOCK) {
         // SAFETY: the table is leaked, as long as the length says.
         let mark = unsafe { &*told.add(block * LINE) };
         if mark.load(Relaxed) != 0 && mark.swap(0, AcqRel) != 0 {
-            crate::watch::written_beside(base + block * BLOCK);
+            // The 4 KiB parts written: slots noted and not yet taken by a
+            // round of the sync, and those it took since (`take`). None
+            // found: the block whole, as before.
+            let mut parts = taken_parts(base, block);
+            if !slots.is_null() {
+                let first = block * SLOTS_A_BLOCK;
+                for i in 0..SLOTS_A_BLOCK.min(count.saturating_sub(first)) {
+                    // SAFETY: the table is leaked, `count` slots long.
+                    if unsafe { (*slots.add(first + i)).load(Acquire) } != 0 {
+                        parts |= 1 << ((i * SLOT) / PART);
+                    }
+                }
+            }
+            if parts_told() && parts != 0 {
+                crate::watch::written_beside_parts(base + block * BLOCK, parts);
+                COUNTS[TOLD_PARTS].fetch_add(u64::from(parts.count_ones()), Relaxed);
+            } else {
+                crate::watch::written_beside(base + block * BLOCK);
+            }
             COUNTS[TOLD].fetch_add(1, Relaxed);
         }
     }
+}
+
+/// The 4 KiB parts of a block.
+const PART: usize = 4 << 10;
+
+/// Whether the hooks tell the watch the 4 KiB parts they wrote, so a copy
+/// over the heap takes those, not the block (`VICTORY_HEAP_HOOKS_PARTS=0`:
+/// the block whole, as before). The heap's 27 MB in the 185 MiB reservation's
+/// lead were refreshed by the block: 8.5 MB a frame copied for 1.6 MB changed
+/// (2026-12-01).
+fn parts_told() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_HOOKS_PARTS").is_none_or(|v| v != "0"))
+}
+
+/// The parts of blocks of the heap at `start` whose slots a round of the sync
+/// took before `tell_watch` saw them: a mask per block.
+static PARTS_TAKEN: std::sync::Mutex<(usize, Vec<u16>)> = std::sync::Mutex::new((0, Vec::new()));
+
+fn parts_seen(start: usize, block: usize, parts: u16) {
+    let mut t = PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if t.0 != start {
+        *t = (start, Vec::new());
+    }
+    if t.1.len() <= block {
+        t.1.resize(block + 1, 0);
+    }
+    t.1[block] |= parts;
+}
+
+fn taken_parts(start: usize, block: usize) -> u16 {
+    let mut t = PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if t.0 != start {
+        return 0;
+    }
+    t.1.get_mut(block).map_or(0, std::mem::take)
 }
 
 /// At a round of the sync of the heap at `start` (`take`: its watch's
@@ -655,6 +711,11 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
                 continue;
             }
             let state = slot.swap(0, AcqRel);
+            // (Kept for `tell_watch`, which may come after: the 4 KiB part
+            // this slot lies in was written.)
+            if state != 0 {
+                parts_seen(t.start, block, 1 << ((i * SLOT) / PART));
+            }
             seen[usize::from(state.min(3))] += 1;
             if state != RECORD {
                 continue;
@@ -1052,7 +1113,7 @@ pub(crate) fn caller(
 /// back; blocks looked at, runs, takings; blocks guarded again; ranges
 /// changed by others; our own writes, the title's copies into the heap; ways
 /// to our view found, not found; blocks told to the watch.
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 const RECORDS: usize = 0;
 const OTHERS: usize = 1;
 const FREES: usize = 2;
@@ -1067,6 +1128,8 @@ const WAYS: usize = 10;
 const NO_WAY: usize = 11;
 const TOLD: usize = 12;
 const DYNAMIC: usize = 13;
+/// Of the blocks told to the watch, their 4 KiB parts told ([`tell_watch`]).
+const TOLD_PARTS: usize = 14;
 
 /// With the frame line: what the hooks did per frame over `frames`.
 pub(crate) fn line(frames: f64) {
@@ -1078,10 +1141,10 @@ pub(crate) fn line(frames: f64) {
         SAID.call_once(|| tracing::info!("heap hooks (VICTORY_HEAP_HOOKS=1): not working, the title's stores were not hooked (the launcher's log says why)"));
         return;
     }
-    let c: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    let c: [f64; 15] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "heap hooks (VICTORY_HEAP_HOOKS=1) per frame: slots taken {:.0} records, {:.0} no records, {:.0} given back; {:.1} blocks in {:.0} runs, {:.1} takings; \
-         {:.2} blocks guarded again, {:.1} ranges changed by others; {:.0} records of ours, {:.0} title copies into the heap; {:.2} ways to our view found, {:.2} not; {:.1} blocks told to the watch",
+         {:.2} blocks guarded again, {:.1} ranges changed by others; {:.0} records of ours, {:.0} title copies into the heap; {:.2} ways to our view found, {:.2} not; {:.1} blocks told to the watch ({:.1} of their 4 KiB parts, VICTORY_HEAP_HOOKS_PARTS)",
         c[RECORDS],
         c[OTHERS],
         c[FREES],
@@ -1094,7 +1157,8 @@ pub(crate) fn line(frames: f64) {
         c[COPIES],
         c[WAYS],
         c[NO_WAY],
-        c[TOLD]
+        c[TOLD],
+        c[TOLD_PARTS]
     );
     // The writes no hook took, by writer: once a line, and their trace every
     // ten lines.

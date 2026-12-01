@@ -2894,6 +2894,30 @@ pub(crate) fn written_beside(at: usize) {
     }
 }
 
+/// Descriptor heap hooks (`crate::heap_hooks`, `VICTORY_HEAP_HOOKS_PARTS`):
+/// the 4 KiB `parts` (a bit each) of the 64 KiB block at `at` were written
+/// through our own view of its page, with no fault. Noted in the journal at
+/// every address the title shows the page at, as a landing beside the guard
+/// is ([`landed_beside`]): the guard stays, the block stays known by its bit,
+/// and a copy over it takes those parts, not the block ([`written_beside`]).
+pub(crate) fn written_beside_parts(at: usize, parts: u16) {
+    let page = at / BLOCK * BLOCK;
+    let mut views = crate::inplace::pages_of(page);
+    if views.is_empty() {
+        views.push(page);
+    }
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &view in &views {
+            j.note(view / BLOCK, parts, now);
+        }
+    }
+    for &view in &views {
+        arena_due(view / BLOCK);
+    }
+}
+
 /// Descriptor heap hooks: the blocks of `[first, last)` that are neither
 /// guarded nor known to be unmapped (memory that is to stay guarded, and was
 /// opened by a change of mapping or by a write of ours).
@@ -3765,7 +3789,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // its writers tell it (the arena's writers, our own landings). The heaps
     // keep theirs: their records are found by them (without, the frame
     // broke and the heaps' sweep took 1.4 s a frame).
-    if no_guards() && !in_heaps(start, end) {
+    if no_guards() && !in_heaps(start, end) && !in_card_pools(start, end) {
         return Some(Vec::new());
     }
     // (Blocks written through our view by the heap hooks are told first.)
@@ -4020,6 +4044,16 @@ fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
 pub(crate) fn no_guards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NO_GUARDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `[start, end)` touches the card pools' reservation (its lead and
+/// back are copies in the PC's memory that only the guards keep up to date:
+/// without them, with `VICTORY_NO_GUARDS`, the frame broke, 2026-12-01).
+fn in_card_pools(start: usize, end: usize) -> bool {
+    #[cfg(windows)]
+    return crate::cardpool::in_reservation(start as u64, (end - start) as u64);
+    #[cfg(not(windows))]
+    return false;
 }
 
 /// Whether `[start, end)` touches a heap of descriptors: a placed
