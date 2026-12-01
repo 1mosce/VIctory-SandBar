@@ -2,13 +2,19 @@
 
 ## Project Overview
 
-VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is the NVIDIA fork of upstream VIctory (DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing).
+VIctory-NVIDIA runs an Xbox Series X|S title's **own x86-64 executable natively on Windows**: no CPU emulation. The title image is mapped into our process, its console imports are bound to our implementations, its D3D12.X calls become host D3D12, and its RDNA2 shader binaries are translated to PC DXIL. This checkout is **VIctory-SandBar**, a fork of `trustno1-coder/VIctory-NVIDIA` (the NVIDIA fork of upstream VIctory: DLSS, DLSS frame generation, AMD FSR 3 frame generation, fork ray tracing) whose only own work is the unified-memory / resizable-BAR memory model described in `docs/memory.md`.
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
 ## Issues and pull requests
 
 These rules are for contributors' agents. The maintainer's own workflow is theirs. One person reviews every pull request, so **the best result is often a test report on an existing pull request, or nothing posted at all**.
+
+**Which repository (required, not optional)**
+
+- **Almost everything goes upstream, to `trustno1-coder/VIctory-NVIDIA`.** Crashes, broken graphics, shaders, DLSS, frame generation, the F1 menu, input, audio, launchers, start-up and every other general problem or change is searched, reported and fixed there, with the rules below exactly as written (they already name `trustno1-coder/VIctory-NVIDIA`). Don't open those issues or pull requests in VIctory-SandBar.
+- **Only the memory model belongs to VIctory-SandBar** (`<SandBar repository URL>`; not published yet): card pools (`VICTORY_CARD_POOLS`, `VICTORY_CARD_FILLS`), heap hooks (`VICTORY_HEAP_HOOKS`), the pool mirror (`VICTORY_POOL_MIRROR`), arena upload (`VICTORY_ARENA_UPLOAD`), land in place (`VICTORY_LAND_IN_PLACE`), no guards and the heap pass at submit (`VICTORY_NO_GUARDS`, `VICTORY_COMING_AT_SUBMIT`), the submit frames (`VICTORY_SUBMIT_FRAMES`, `VICTORY_SUBMIT_DEPTH` as `victory play` defaults) and `docs/memory.md`. A problem is SandBar's only if it goes away with those switches off; if it stays with all of them off, it is upstream's.
+- For SandBar's own issues and pull requests, follow the same rules with `<SandBar repository URL>` in place of `trustno1-coder/VIctory-NVIDIA`: search its open and closed issues and pull requests first, carry accurate labels (`memory` at least), and close your own that are no longer relevant. Search upstream too: the same problem may already be known or fixed there.
 
 **Every time you start, and after every update of `main` (required, not optional)**
 

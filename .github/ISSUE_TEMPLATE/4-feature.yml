@@ -7,6 +7,7 @@ body:
     attributes:
       value: |
         For a new feature or an improvement.
+        **VIctory-SandBar only takes issues about its memory model**: problems that go away with the memory switches off ([docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off)), or work on that model. Anything else, [report it to VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/new/choose) after searching its open and closed issues.
         Search the [open issues](../issues) first; if yours is there, add your logs to it instead.
   - type: textarea
     id: what

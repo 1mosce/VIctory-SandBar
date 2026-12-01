@@ -1,0 +1,71 @@
+name: Memory model problem
+description: "A problem that goes away with one of SandBar's memory switches off (card pools, heap hooks, pool mirror and the rest)."
+title: "[memory] "
+labels: [bug, memory]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        VIctory-SandBar's own work is only its memory model ([docs/memory.md](../blob/main/docs/memory.md)). This form is for a problem that **goes away when one of its switches is off**: turn them off one at a time, as [docs/memory.md](../blob/main/docs/memory.md#defaults-and-turning-one-off) shows, and say which one made the difference.
+        If the problem stays with all of them off, it is not SandBar's: [report it to VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues/new/choose) after searching its open and closed issues.
+        Search the [open and closed issues](../issues?q=is%3Aissue) here first; if yours is there, add your logs to it instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you see (a crash, gray faces or textures, broken graphics, low frame rate), where in the game, and whether it happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: switch
+    attributes:
+      label: Which switch makes it go away
+      description: "The switch you turned off (for example `--set VICTORY_POOL_MIRROR=0`), and what happened with each one you tried."
+      placeholder: "VICTORY_POOL_MIRROR=0: gone. VICTORY_CARD_POOLS=0: still there."
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, driver and resizable BAR
+      description: Whether resizable BAR is on matters for the card pools.
+      placeholder: RTX 3080 10 GB, driver 621.24, resizable BAR on
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: CPU, RAM and Windows version
+      placeholder: Ryzen 7 5800X, 32 GB, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Commit
+      description: The VIctory-SandBar commit you built (`git rev-parse --short HEAD`), or F3's BUILD line.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: How you started it (`victory play`, a double click, or the script launcher with `-More`), Series X or S, resolution, DLSS mode, frame generation, ray tracing, and anything else you changed in F1.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Drag both files into this box, from the run with the problem. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+        1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path at the start, on the line `Log: ...`.
+        2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\` if there is one from that run.
+    validations:
+      required: true
+  - type: dropdown
+    id: claim
+    attributes:
+      label: Are you working on a fix?
+      options:
+        - "No"
+        - "Yes, I'm on it"
+        - "I'd like to, with some pointers"

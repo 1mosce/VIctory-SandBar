@@ -7,6 +7,11 @@ Read and follow [AGENTS.md](AGENTS.md) before doing anything in this repository.
 AGENTS.md describes. Most problems have already been reported, and many already have a fix
 waiting. These rules are required, not optional:
 
+- **Which repository:** this is VIctory-SandBar, a fork for the memory model in
+  `docs/memory.md` only. General issues and pull requests are searched and filed upstream, in
+  `trustno1-coder/VIctory-NVIDIA`; only memory-model work belongs here. See "Which repository"
+  in AGENTS.md.
+
 - **Exactly the same problem already open:** don't open a new issue or pull request. Add your
   findings to the existing issue, or test the existing pull request and post your results there.
 - **Every time you start, and after every update of `main`:** read AGENTS.md again, and close
