@@ -33,6 +33,10 @@ pub mod cardpool;
 #[cfg(windows)]
 mod arena;
 #[cfg(windows)]
+pub mod copycount;
+#[cfg(windows)]
+mod gpureads;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;

@@ -414,6 +414,10 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let got = virtual_alloc_traced(base, size, kind, flags, protect);
+    #[cfg(windows)]
+    if !got.is_null() && victory_gpu::copycount::copies_on() {
+        victory_gpu::copycount::noted_alloc(got as u64, size as u64, kind, protect);
+    }
     // The title's calls into a reservation in the card's memory
     // (`victory_gpu::cardpool`), told while that is new.
     #[cfg(windows)]
@@ -2235,6 +2239,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    // A mapped run, as an allocation of its own for the copy counter.
+    #[cfg(windows)]
+    if victory_gpu::copycount::copies_on() && !address.is_null() {
+        victory_gpu::copycount::noted_alloc(address as u64, (n * PAGE) as u64, victory_gpu::copycount::MAPPED, 0);
+    }
     // Into the front of a reservation in the card's memory
     // (`victory_gpu::cardpool`): that is its memory already.
     #[cfg(windows)]

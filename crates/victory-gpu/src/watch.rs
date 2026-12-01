@@ -3975,6 +3975,10 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    #[cfg(windows)]
+    if crate::copycount::copies_on() {
+        crate::copycount::noted_write("DirectStorage (kernel)", at as u64, len as u64);
+    }
     // The arena uploaded on write: noted before the bytes (no call comes
     // after them here); the notice of their end notes it again
     // ([`title_memory_written`], [`stream_written`]).
@@ -4004,6 +4008,10 @@ pub fn writing(at: usize, len: usize) {
 /// `SoftViews`) intact so the next refresh reports only the written blocks
 /// without tearing down and re-arming protections.
 pub fn stream_written(at: usize, len: usize, all_views: bool) {
+    #[cfg(windows)]
+    if crate::copycount::copies_on() {
+        crate::copycount::noted_write("DirectStorage (streamed)", at as u64, len as u64);
+    }
     if len == 0 {
         return;
     }
@@ -4052,6 +4060,10 @@ pub struct KernelWrite(usize, usize, #[allow(dead_code)] crate::arena::Noting);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    #[cfg(windows)]
+    if crate::copycount::copies_on() {
+        crate::copycount::noted_write("file reads", at as u64, len as u64);
+    }
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4137,6 +4149,10 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(windows)]
+    if crate::copycount::copies_on() {
+        crate::copycount::noted_write(if pages { "DirectStorage (pages)" } else { "DirectStorage (written)" }, at as u64, len as u64);
+    }
     if len == 0 {
         return;
     }
@@ -4557,6 +4573,10 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(windows)]
+    if crate::copycount::copies_on() {
+        crate::copycount::noted_write("remaps (pages newly shown)", at as u64, len as u64);
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
     // The arena uploaded on write: all that it shows now is new.
@@ -4878,6 +4898,11 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // The copy counter: who wrote a guarded block, and where.
+        #[cfg(windows)]
+        if crate::copycount::copies_on() && PROTECTED.any(block, block + 1) {
+            crate::copycount::noted_guard_fault(at as u64, r.ExceptionAddress as u64);
+        }
         // The arena uploaded on write, written at its own address (its view
         // was guarded with another of the page's): due until guarded again,
         // whichever way this fault goes on. Before anything makes it writable.

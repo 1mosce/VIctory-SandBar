@@ -1403,6 +1403,8 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         }
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        #[cfg(windows)]
+        crate::copycount::copy_reason("after a title buffer copy");
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -7358,6 +7360,8 @@ impl Shadow {
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
+                #[cfg(windows)]
+                crate::copycount::copy_reason(if next == GUARDED { "guard blocks" } else { "write-watch pages" });
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -7376,6 +7380,8 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(windows)]
+        crate::copycount::copy_reason("unwatched, whole");
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
@@ -7622,7 +7628,11 @@ impl Shadow {
                 at = next;
             }
         }
+        #[cfg(windows)]
+        let why = crate::copycount::current_reason();
         wide_each_scoped(parts.len(), 1, &|lo, hi| {
+            #[cfg(windows)]
+            crate::copycount::copy_reason(why);
             for &(from, to, known) in &parts[lo..hi] {
                 self.take(from, to, known);
             }
@@ -7806,6 +7816,10 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // (The copy counter: our bytes before, to see what the copy changed.)
+        #[cfg(windows)]
+        // SAFETY: our copy's own bytes, `[from, to)` of it.
+        let before = (crate::copycount::copies_on() && from < to).then(|| unsafe { std::slice::from_raw_parts(at, to - from) }.to_vec());
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -7815,6 +7829,11 @@ impl Shadow {
             });
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
+        #[cfg(windows)]
+        if let Some(before) = before {
+            // SAFETY: as above.
+            crate::copycount::noted_refresh(from as u64, &before, unsafe { std::slice::from_raw_parts(at, to - from) });
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
