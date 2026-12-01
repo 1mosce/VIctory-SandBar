@@ -1,18 +1,18 @@
 # VIctory-SandBar
 
-VIctory-SandBar is a fork of
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-itself a fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory): a
-compatibility layer that runs an Xbox Series title's own executable natively on
-Windows, from files **you** supply, with its graphics translated to Direct3D 12.
-It is for PCs with **NVIDIA RTX cards**, and its own work is tuned and measured
-on an **RTX 3080 10 GB with resizable BAR**.
+VIctory-SandBar is an independent continuation of the
+[VIctory](https://github.com/Marvisak/VIctory) line of work: a compatibility
+layer that runs an Xbox Series title's own executable natively on Windows, from
+files **you** supply, with its graphics translated to Direct3D 12. It is for PCs
+with **NVIDIA RTX cards**, and its own work is tuned and measured on an
+**RTX 3080 10 GB with resizable BAR**.
 
-Everything VIctory-NVIDIA does (DLSS, frame generation, the F1 menu, the stats
-panel, the launchers) is here too. What this fork adds is **how the title's
-memory is placed**. The name is a play on Resizable BAR ("ReBar"): the title's
-CPU writing straight into the card's memory through the BAR, a stretch of
-memory between CPU and GPU that both reach.
+It carries what the VIctory forks before it built (DLSS, frame generation, the
+F1 menu, the stats panel, the launchers; see [Credits](#credits)), and its own
+focus is **how the title's memory is placed**: unified memory over resizable
+BAR. The name is a play on Resizable BAR ("ReBar"): the title's CPU writing
+straight into the card's memory through the BAR, a stretch of memory between
+CPU and GPU that both reach.
 
 > **This repository contains no game files, code or assets.** You need your
 > own legally obtained copy of the title. It is not affiliated with or endorsed
@@ -40,8 +40,11 @@ cheaper way for each region of title memory:
   descriptor heap is hooked, so the heap is never read back to find changes
   (35 ms a frame down to 1.3 ms).
 - **Pool mirror** (`VICTORY_POOL_MIRROR=1277`): the title's 1277 MiB GPU pool
-  is mirrored on the card; CPU writes are sent in one batch per submission and
-  shader writes come back by a compare on the card.
+  is mirrored on the card; CPU writes are sent in one batch per submission.
+  Textures over the pool are detiled from the mirror
+  (`VICTORY_POOL_MIRROR_TEXTURES=1`), so they see what shaders wrote there, and
+  are detiled again behind submissions that declare shader writes. Nothing of
+  the pool is copied back to title memory (`VICTORY_POOL_BACK=0`).
 - **Arena upload-on-write** (`VICTORY_ARENA_UPLOAD=1`), **card fills**
   (`VICTORY_CARD_FILLS=1`), **land in place** (`VICTORY_LAND_IN_PLACE=2`),
   **no guards** (`VICTORY_NO_GUARDS=1`) and the **heap pass at submit**
@@ -54,48 +57,47 @@ cheaper way for each region of title memory:
 All of these are defaults of `victory.exe` (`victory play`, or a double click).
 The script launcher `scripts\play-nvidia.ps1` does not set them. Any memory
 switch can be turned off with `--set NAME=0` or a `NAME=0` line in
-`victory-settings.txt`; the submit frames go back to the layer's own
-`VICTORY_SUBMIT_FRAMES=1` and `VICTORY_SUBMIT_DEPTH=64`.
+`victory-settings.txt` (`VICTORY_POOL_BACK=1` puts the pool's copy-back back
+in); the submit frames go back to the layer's own `VICTORY_SUBMIT_FRAMES=1` and
+`VICTORY_SUBMIT_DEPTH=64`.
 How it all works, the full measurements and what is still open:
 **[docs/memory.md](docs/memory.md)**.
 
-Measured on one PC (RTX 3080 10 GB, Series S profile, 1280x720, no ray
-tracing, DLSS or frame generation, diagnostics build, unattended runs in one
-scene, 20-50 s after the world appears); the range is over several runs:
+Measured on one PC (RTX 3080 10 GB with resizable BAR, Ryzen 9 7900X3D; Series S
+profile, 1280x720; no ray tracing, DLSS or frame generation; diagnostics build;
+the normal view, about 5,500 draws a frame), with the current defaults:
 
-| | Before | Now |
+| | At the start of this work | Now |
 |---|---|---|
-| Frame rate | 21.7-22.7 fps | 22.4-24.1 fps |
-| 1% low | about 10 fps | about 11-14 fps |
-| Card busy | about 70% | about 88-94% |
-| Preparing on the submitting thread (median) | about 36-43 ms | 30.6-32.4 ms (measured before the submit frames) |
+| Frame rate | 21.7-22.7 fps | **26.0 fps** |
+| Frame time | | **38.5 ms** |
+| 1% low | about 10 fps | **14.7 fps** |
+| 99th percentile frame | | 68.1 ms |
+| Card time in the title's lists | | 25.9 ms a frame |
 | The title's waits on guards / at list close | 22 ms / 12.4 ms a frame | 0.1 ms / 0.2 ms |
 
-The submit frames took the title's wait at presents from 11.8 ms a frame to
-none and the card's idle time between submissions from 18.3 to 8.1 ms a
-frame, with the image held; the frame rate stayed the same within noise.
+Leaving out the pool's copy-back also uses about 700 MB less video memory than
+with it. These numbers are from one machine; do not read them as a promise for
+other PCs.
 
-Known problems with the memory model: some faces and textures can still load
-gray (likely VRAM pressure on a 10 GB card), and it has been tested on one card
-only. A card pools start needs resizable BAR on; without it the log says so
-and that part is made as before.
+**Tested only with the Series S profile.** Card pools on the Series X profile
+hung a PC once in early testing, so the Series X profile with the memory model
+is untested and unsupported for now. Card pools need resizable BAR on; without
+it the log says so and that part is made as before (that fallback is
+untested).
+
+Known problems with the memory model: some faces still load gray at times
+(likely VRAM pressure on a 10 GB card), and it has been tested on one card
+only.
 
 ## Reporting a problem
 
-**Most problems belong upstream.** VIctory-SandBar only adds the memory model
-above; crashes, broken graphics, DLSS, frame generation, the F1 menu, input,
-launchers and everything else are VIctory-NVIDIA's. Report those at
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues),
-after searching its open and closed issues, and send pull requests there too.
-
-**Only problems with this fork's memory model belong here**: ones that go
-away when the memory switches are off (see
-[docs/memory.md](docs/memory.md#defaults-and-turning-one-off); try them one at
-a time and say which one made the difference). Report those at
-`<SandBar repository URL>` once this repository is published. If the problem
-stays with every memory switch off, it is not SandBar's: report it upstream.
-
-Either way:
+Report problems, send pull requests and ask questions at VIctory-SandBar's own
+repository, `<SandBar repository URL>` (not published yet), after searching its
+open and closed issues. If you suspect the memory model, turn its switches off
+one at a time (see
+[docs/memory.md](docs/memory.md#defaults-and-turning-one-off)) and say which
+one made the difference.
 
 > Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -144,9 +146,8 @@ Either way:
 
 ## Quick start: how to run it
 
-**There are no VIctory-SandBar releases yet.** A `victory.exe` from a
-VIctory-NVIDIA release runs the game, but without this fork's memory model.
-To play this fork, build it (below), then:
+**There are no VIctory-SandBar releases yet.** To play it, build it (below),
+then:
 
 1. Put `target\release\victory.exe` into the folder of **your own dump** of
    the title's Xbox Series build v1.0.2.1, next to `game_scarlett_master.exe`
@@ -357,7 +358,7 @@ F3 panel, is `cargo build --locked --profile diag -p victory --features diagnost
 
 The script launcher still works
 (`powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe '...'`,
-after `.\Get-NVIDIA-DLSS.cmd`), but it runs VIctory-NVIDIA's settings,
+after `.\Get-NVIDIA-DLSS.cmd`), but it runs the layer's general settings,
 without the memory model; [docs/memory.md](docs/memory.md#defaults-and-turning-one-off)
 shows how to add it with `-More`.
 
@@ -615,15 +616,14 @@ only to test a problem, and change it back if nothing improves.
 - **Odd colors in reflections**: turn REFLECTION ESTIMATE off.
 - **Picture broken after an update**: TOOLS > CLEAR SHADER CACHE, then RESET ALL TO PLAY DEFAULTS if it is still broken.
 
-## What comes from VIctory-NVIDIA
+## What it carries from earlier VIctory forks
 
-Most of what you see in play comes from VIctory-NVIDIA, which was built by
-running and comparing many VIctory forks on NVIDIA cards and carrying over
-what worked. Its base since 2026-11-26 is
+Most of what you see in play was built by earlier VIctory forks, by running
+and comparing many of them on NVIDIA cards and carrying over what worked. The
+base of that work since 2026-11-26 is
 [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
-(`02fc18a`); foxhound's own README is kept as
-[docs/README-nvidia.md](docs/README-nvidia.md) and its measurements are in
-[docs/findings.md](docs/findings.md). Among what it brings:
+(`02fc18a`); its measurements are in [docs/findings.md](docs/findings.md).
+Among what it brings:
 
 - the Series X profile at a native 2560x1440, and the Series S profile;
 - DLSS upscaling and DLSS frame generation (2x to 6x) through NVIDIA
@@ -637,15 +637,7 @@ what worked. Its base since 2026-11-26 is
   reflections in place of the title's ray tracing;
 - one-step launchers and fetchers for NVIDIA's, AMD's and Microsoft's files.
 
-### Where VIctory-NVIDIA stands
-
-VIctory-NVIDIA's own numbers, on its test PC (Windows 11, Ryzen 7 9800X3D,
-64 GB RAM, GeForce RTX 5070 12 GB; Series X profile, 2560x1440 output, DLSS
-Quality, the opening rooms): mostly 26-30 frames a second rendered, frame
-generation 2x to 6x on top, no device losses or crashes in its measured runs.
-These are not VIctory-SandBar measurements.
-
-What is known to be wrong there, and so here too:
+### Known problems outside the memory model
 
 - **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
   menu's RAY TRACING, turns it on: slow and with a broken picture on this
@@ -653,12 +645,13 @@ What is known to be wrong there, and so here too:
 - **Frame generation needs room in the card's memory.** The layer fills the
   card with textures up to its budget; with frame generation on from the start
   the launcher holds a fifth of the budget back (a little less while it is only
-  ready), so a few more textures can come late. On a 10 GB card with this
-  fork's memory model, room is tighter still.
+  ready), so a few more textures can come late. On a 10 GB card with the
+  memory model, room is tighter still.
 - **Frames are only generated while the game's window has the focus**, and
   about a second passes after a change before they come.
 - **The first run of every new build stutters** while the driver compiles
-  pipelines (foxhound's README, *Warming up*, says how to make them ahead).
+  pipelines (the launcher's `-Preload`, or F1, TOOLS, PRELOAD SHADERS, makes
+  them ahead).
 - "SAVE AND RESTART NOW" can leave the old game's process behind without a
   window; it goes when the PC restarts.
 - What foxhound lists as wrong (the heat-haze pass left out, hitches in
@@ -699,7 +692,7 @@ is downloaded unless you run that file; `VICTORY_STREAMLINE_DIR` names another
 folder if you have the Streamline SDK already.
 
 `scripts\play-nvidia.ps1` is the launcher for a build of your own. It runs
-VIctory-NVIDIA's settings without this fork's memory model (add it with
+the layer's general settings without the memory model (add it with
 `-More`, as [docs/memory.md](docs/memory.md#defaults-and-turning-one-off)
 shows; `victory.exe play` has it on). Its options:
 
@@ -739,8 +732,6 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 - [docs/memory.md](docs/memory.md): this fork's memory model, region by
   region: what it does, the measurements, how to turn parts off, what is open.
-- [docs/README-nvidia.md](docs/README-nvidia.md): foxhound's own README
-  (set-up by hand, warming up, its switches).
 - [docs/troubleshooting.md](docs/troubleshooting.md): common errors and what
   to do about them.
 - [docs/architecture.md](docs/architecture.md): the layer's parts.
@@ -762,11 +753,10 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
-  and everyone who sent it pull requests: the direct upstream of this fork,
-  and everything above the memory model.
+- **The maintainer of the NVIDIA fork this project continues**, and everyone
+  who sent it pull requests: everything above the memory model.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
-  readmet3xt-lab: VIctory-NVIDIA's base since 2026-11-26, and through it:
+  readmet3xt-lab: the base of that work since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.
@@ -785,8 +775,7 @@ A tree of other people's work with a little on top; the history is kept.
   the title's memory between CPU and GPU by residency instead of by copies,
   done there with a driver patch on Linux/RADV, was the inspiration for this
   fork's memory model. No code of it is used here.
-- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves, in
-  [VIctory-NVIDIA discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
+- Testing save sharing (F1 > EXPORT SAVE / IMPORT SAVE) with their own saves:
   [DueTonight](https://github.com/DueTonight) and
   [mikan123pro](https://github.com/mikan123pro).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
@@ -796,6 +785,6 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as VIctory, foxhound and VIctory-NVIDIA. See
+GPL-3.0-or-later, as VIctory and foxhound. See
 [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).

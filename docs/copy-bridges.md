@@ -266,9 +266,9 @@ Before any switch becomes a default, a run on the target NVIDIA driver must esta
     `repository_passes_policy` (on a file this change does not touch).
   - baseline `829188e`, same workflow: the same nine failures (plus one flaky
     `host::card_steps` test in that run); `victory-gpu` lib 914 passed.
-  - branch run: https://github.com/CwWwWwW/VIctory-NVIDIA/actions/runs/46269247875 ; baseline
-    run: https://github.com/CwWwWwW/VIctory-NVIDIA/actions/runs/46267700603 . The documentation
-    was amended after the tested source tip; no source changed after the run.
+  - both runs were CI runs on the contributor's own fork (branch run 46269247875, baseline
+    run 46267700603). The documentation was amended after the tested source tip; no source
+    changed after the run.
 - The tests added by this work cover the admission/openability/accounting decisions (unit tests) and
   the placement mechanics on the software adapter: the placed buffer reads and writes title bytes
   at the right offset, a title view reprotected and unmapped under the heap, the section's pages

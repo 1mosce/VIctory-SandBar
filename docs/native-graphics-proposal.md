@@ -1,6 +1,6 @@
 # Native Graphics controls proposal
 
-VIctory-NVIDIA's F1 menu already gives players a way to change graphics
+The F1 menu already gives players a way to change graphics
 and diagnostics options while the game is open. A native Graphics row
 would give players a second way to reach common settings through the game's
 own keyboard and controller navigation.
@@ -92,7 +92,7 @@ fn commit_dlss_frame_generation(
 }
 ```
 
-The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [NVIDIA fork DLL setup](https://github.com/trustno1-coder/VIctory-NVIDIA/blob/main/docs/dlss.md#setup)
+The launcher already uses `VICTORY_STREAMLINE_DIR` to find the NVIDIA SDK DLLs, including `sl.interposer.dll`, `sl.dlss_g.dll`, and `nvngx_dlssg.dll`. This proposal uses that setup and the existing Streamline multiplier limits. With a live proxy the choice takes effect on the next present. Otherwise the launcher reads it on the next start. [DLL setup](dlss.md#setup)
 
 [F1 menu implementation](../crates/victory-gpu/src/host/menu.rs) ·
 [Upstream prototype](https://github.com/Marvisak/VIctory/pull/2863) ·

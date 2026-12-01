@@ -104,7 +104,7 @@ outputs must not be replaced with output from this decoder.
 
 ## Scope and overlap
 
-Open [#623](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/623) also changes
+An earlier fork's open pull request #623 also changes
 BCPack scheduling for performance. This is a correctness fix against current
 main; any alternate C scheduler should satisfy these independent cases before
 being selected. The changes in #614 and #1633 concern other CPU/memory paths.

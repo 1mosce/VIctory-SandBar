@@ -1,9 +1,8 @@
 # Troubleshooting
 
 The questions asked most often in the issues, with the answers given there.
-Before opening a new issue, update to the
-[latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest)
-and look for your error below. Many crashes reported on older releases are
+Before opening a new issue at `<SandBar repository URL>`, update to the latest
+release (or build the latest `main`) and look for your error below. Many crashes reported on older releases are
 already fixed.
 
 ## Before you report a problem

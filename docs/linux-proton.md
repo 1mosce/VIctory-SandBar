@@ -367,7 +367,7 @@ can leave delete-on-close files behind. Do not delete backing files belonging
 to a live process.
 
 Two compiler corrections avoid increasing worker stacks: iterative ordered
-decision-diagram evaluation from [#1103](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1103),
+decision-diagram evaluation from an earlier fork's pull request #1103,
 and single-latch DXIL loop normalization from
 [canonical #2309](https://github.com/Marvisak/VIctory/pull/2309).
 The backing policy follows [canonical #2519](https://github.com/Marvisak/VIctory/pull/2519),
@@ -408,7 +408,7 @@ contained no GPU fault or reset. This does not establish a GPU execution hang,
 nor does it certify gameplay. The external resource guards must remain enabled.
 
 The `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains` workaround described in
-[fork #1199](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1199) and
+an earlier fork's pull request #1199 and
 [canonical #542](https://github.com/Marvisak/VIctory/pull/542) passed the focused
 stock-vkd3d GPU copy/scatter checks here, but did not prevent the loading-time
 telemetry stop. It is not a demonstrated fix for this laptop's remaining stall.

@@ -154,7 +154,7 @@ interview scenes (both at the 30 fps cap) was 54.1 % folded against 54.9 %
 without (18.0 against 18.3 ms per frame).
 
 Thread ids in groups of several host waves (`VICTORY_THREAD_TICKET`, on by
-default; from VIctory-NVIDIA 854f57f): NVIDIA fills 2-D groups from 16 x 2
+default; from an earlier fork's commit 854f57f): NVIDIA fills 2-D groups from 16 x 2
 tiles, so a wave's first flat id rounded down is not its base; programs with
 console lanes in such groups take their console threads from an LDS counter
 (`lower.rs` `wave_base`).

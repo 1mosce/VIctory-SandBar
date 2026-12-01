@@ -2,8 +2,8 @@
 
 This page explains how VIctory-SandBar places the title's memory on a PC with
 an NVIDIA card, why, and what it measured. It is written for players who want
-to know what the defaults do and for contributors from the other VIctory forks
-who want to compare or port the work.
+to know what the defaults do and for contributors who want to compare or port
+the work.
 
 Every switch named here is a `VICTORY_*` environment variable read by the
 layer. The code and its commit messages are the authority; the module docs
@@ -134,17 +134,28 @@ So the pool stays in PC memory, and a mirror of it lives on the card:
 - **CPU writes** are found by **one write-watch sweep per submission**, plus
   the writers' notices, and sent up in **one batched copy list** that runs
   before the submission's own lists.
-- **Shader writes** go back by a **compare on the card**: the ranges a
-  submission declares are copied on the card before its lists, and a compute
-  pass after them packs only the **256-byte blocks that differ**, each with a
-  mask of the dwords that differ, into memory the CPU reads. The **relay
-  thread lands** those dwords into title memory **before the title's fence**
-  is signalled. Landing tells the texture readers, so textures over those pages
-  are refreshed.
+- **Textures over the pool are detiled from the mirror**
+  (`VICTORY_POOL_MIRROR_TEXTURES=1`, a `victory play` default since commit
+  `8ddd9939`), so they see what shaders wrote there. Each submission that
+  declares shader writes over the pool raises the notice count of those
+  ranges when it is prepared, so the refreshes of later submissions, which run
+  behind its writes on the queue, detile those textures again.
+- **Nothing of the pool is copied back** to title memory
+  (`VICTORY_POOL_BACK=0`, a `victory play` default since `8ddd9939`): no
+  before-copies kept on the card, no compare pass, no landing. Title memory
+  keeps its own bytes where shaders wrote the mirror, so the title's CPU writes
+  found by the sweep are not sent over any range shaders were declared to
+  write.
 
-The copy-back is recorded off the hot path, with buffers and lists reused:
-its time on the submitting thread went from 6.4-10.7 ms to 1.3-1.5 ms a frame.
-The kept buffers cost about 400 MB more VRAM.
+With `VICTORY_POOL_BACK=1` (the layer's own default) shader writes go back by
+a **compare on the card**: the ranges a submission declares are copied on the
+card before its lists, and a compute pass after them packs only the
+**256-byte blocks that differ**, each with a mask of the dwords that differ,
+into memory the CPU reads. The **relay thread lands** those dwords into title
+memory **before the title's fence** is signalled, and landing tells the
+texture readers. That copy-back is recorded off the hot path (its time on the
+submitting thread went from 6.4-10.7 ms to 1.3-1.5 ms a frame), but its kept
+buffers cost VRAM: leaving it out uses about 700 MB less video memory.
 
 ### Arena upload-on-write: the 16 GiB arena refreshed by notices
 
@@ -234,7 +245,7 @@ the time. It is now off unless asked for, as the other diagnostics are.
 | Card pools: lead (descriptor heap) | 38 MiB | PC memory, with a copy for the GPU | heap hooks tell the records written; guards on the heap | as before (compare and landing) |
 | Card pools: write-combined part | 47 MiB | **card memory, mapped for the CPU through the BAR** | the title's stores are already there | (title does not read it) |
 | Card pools: cached back | 100 MiB | PC memory, with a copy in card memory | guards and refresh, as before | as before (compare and landing) |
-| Write-combined GPU pool | 1277 MiB | PC memory, **mirrored** in reserved card buffers | one write-watch sweep and batched upload per submission | card-side compare, packed diffs landed by the relay thread |
+| Write-combined GPU pool | 1277 MiB | PC memory, **mirrored** in reserved card buffers; textures over it detiled from the mirror | one write-watch sweep and batched upload per submission | not copied back (`VICTORY_POOL_BACK=0`); the GPU's own readers see the mirror |
 | GPU arena | 16 GiB reserved | PC memory, with copies for the GPU | refreshed from the writers' notices only | (title does not read it back) |
 | Cached GPU memory the title reads back | varies | PC memory, **opened in place** as a host heap | (the card reads it in place) | the GPU writes it in place, nothing to land |
 | The rest | | PC memory, with copies for the GPU (the shadow) as before | write watch and refresh at submission | compare and landing as before |
@@ -248,7 +259,7 @@ the time. It is now off unless asked for, as the other diagnostics are.
   │  (mapped from VRAM)  │                         │  (same address as title) │
   │                      │  sweep + batched upload │                          │
   │  1277 MiB pool ──────┼────────────────────────►│ pool mirror (tiles)      │
-  │                ◄─────┼─────────────────────────┤  packed diffs landed     │
+  │                      │   (no copy-back)        │  textures detiled here   │
   │                      │  notices → refresh      │                          │
   │  16 GiB arena ───────┼────────────────────────►│ arena copies             │
   │                      │                         │                          │
@@ -270,6 +281,8 @@ VICTORY_CARD_FILLS=1
 VICTORY_ARENA_UPLOAD=1
 VICTORY_LAND_IN_PLACE=2
 VICTORY_POOL_MIRROR=1277
+VICTORY_POOL_MIRROR_TEXTURES=1
+VICTORY_POOL_BACK=0
 VICTORY_NO_GUARDS=1
 VICTORY_COMING_AT_SUBMIT=1
 VICTORY_SUBMIT_FRAMES=2
@@ -287,14 +300,14 @@ wins over the default in either of these ways:
   `VICTORY_HOME`): `VICTORY_POOL_MIRROR=0`. A line with an empty value,
   `VICTORY_POOL_MIRROR=`, removes the default instead.
 
-`0` turns each of the first eight off. The submit frames are numbers, not
+`0` turns each of the on/off switches off; `VICTORY_POOL_BACK=1` puts the
+pool's copy-back back in. The submit frames are numbers, not
 on/off: `VICTORY_SUBMIT_FRAMES=1` and `VICTORY_SUBMIT_DEPTH=64` (or empty
 lines for both) are the layer's own behaviour from before; `VICTORY_SUBMIT_FRAMES=0`
 is stricter still (the present waits until its own frame is sent). Turning
 one off is the first thing to try if you suspect the memory model for a
-problem, one switch at a time. A problem that stays with all of them off is
-not this fork's: report it to
-[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues).
+problem, one switch at a time, and say which one made the difference when you
+report it at `<SandBar repository URL>` (not published yet).
 
 The script launcher `scripts\play-nvidia.ps1` starts `victory run` with its
 own list of settings, which does **not** include the memory model. To try it
@@ -304,6 +317,7 @@ there, add the switches with `-More`:
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More @{
   VICTORY_CARD_POOLS='185:38:47'; VICTORY_HEAP_HOOKS='1'; VICTORY_CARD_FILLS='1'
   VICTORY_ARENA_UPLOAD='1'; VICTORY_LAND_IN_PLACE='2'; VICTORY_POOL_MIRROR='1277'
+  VICTORY_POOL_MIRROR_TEXTURES='1'; VICTORY_POOL_BACK='0'
   VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1'
   VICTORY_SUBMIT_FRAMES='2'; VICTORY_SUBMIT_DEPTH='128' }
 ```
@@ -314,19 +328,25 @@ where they are not set by hand.
 
 ## Measured results
 
-One machine, one scene, unattended runs. Do not read these as a promise for
-other PCs.
+One machine, one scene. Do not read these as a promise for other PCs.
 
-- **Setup**: RTX 3080 10 GB with resizable BAR; Series S profile, 1280x720; no
-  ray tracing, no DLSS, no frame generation; the diagnostics build; started by
-  the unattended bench script with `victory play` settings; measured 20-50 s
-  after the world appears.
+- **Setup**: RTX 3080 10 GB with resizable BAR, Ryzen 9 7900X3D; Series S
+  profile, 1280x720; no ray tracing, no DLSS, no frame generation; the
+  diagnostics build; `victory play` settings; the normal view, about 5,500
+  draws a frame.
 
-| | Before (`victory play`, before the fork's defaults) | Fork defaults (latest runs, the current defaults) |
+| | At the start of this work (`victory play`, before the fork's defaults) | Current defaults (`sandbar` at `8ddd9939`) |
 |---|---|---|
-| Frame rate | 21.7-22.7 fps | **22.4-24.1 fps** |
-| 1% low | about 10 fps | **about 11-14 fps** |
-| Card busy | about 70% | about 88-94% |
+| Frame rate | 21.7-22.7 fps | **26.0 fps** |
+| Frame time | | **38.5 ms** |
+| 1% low | about 10 fps | **14.7 fps** |
+| 99th percentile frame | | 68.1 ms |
+| Card time in the title's lists | | 25.9 ms a frame |
+| Video memory | | about 700 MB less than with the pool's copy-back |
+
+Before the pool's copy-back was left out, the same defaults measured
+22.4-24.1 fps (1% low about 11-14 fps, card busy about 88-94%) over several
+unattended runs.
 
 Single runs along the way, before the submit frames: the fork's defaults
 first gave 23.0 fps (1% low 12.0, card busy 92.8%, preparing on the
@@ -356,9 +376,14 @@ layer's submitting thread and on the card.
 
 ## Known limits and open work
 
-- **Some faces and textures can still load gray.** Likely VRAM pressure: about
-  9.4 GB of the 10 GB card is in use, and the pool mirror's tiles are not
-  counted against the texture budget.
+- **Tested only with the Series S profile.** Card pools on the Series X
+  profile hung a PC once in early testing, so the Series X profile with the
+  memory model is untested and unsupported for now.
+- **Resizable BAR is required for card pools.** Without it they are not made
+  and the reservation falls back to how it was made before; that fallback is
+  untested.
+- **Some faces still load gray at times.** Likely VRAM pressure on a 10 GB
+  card: the pool mirror's tiles are not counted against the texture budget.
 - **About 3.4 GB of shadow windows still live in PC memory** and are read by
   the GPU over PCIe. `VICTORY_INPLACE=3` and `VICTORY_INPLACE_VIEW=1` only
   place such windows when they are created; nothing moves them later.
@@ -387,7 +412,7 @@ layer's submitting thread and on the card.
 
 - [unified-memory-audit.md](unified-memory-audit.md) and
   [unified-memory-classes.md](unified-memory-classes.md): the shadow's memory
-  classes and copy-back as inherited from upstream.
+  classes and copy-back as inherited from earlier VIctory forks.
 - [copy-bridges.md](copy-bridges.md): placed copies and the copy machinery.
 - [memory-separation.md](memory-separation.md) and
   [windows-memory.md](windows-memory.md): commit, RAM and VRAM limits on

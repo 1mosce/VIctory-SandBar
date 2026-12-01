@@ -5,7 +5,7 @@ This work supplements existing upstream fixes with four shader corrections and p
 
 ## Current merged-tree validation
 
-Upstream base: `64d4931b3dd90305134512b805fc98f04119fb6e`. Final tested source: `b2a3dabad7daf0e7ba3943a0ace2515e487c25dd`. Published as [PR #479](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/479).
+Upstream base: `64d4931b3dd90305134512b805fc98f04119fb6e`. Final tested source: `b2a3dabad7daf0e7ba3943a0ace2515e487c25dd`. Published as pull request #479 of an earlier fork.
 
 - Full default workspace: **1095 passed, 0 failed, 52 ignored**, including **300 shader tests**. Nested HLE child results are not counted twice.
 - Both Clippy configurations passed after integration; the final helper extraction also passes all-targets/all-features Clippy. Asset policy: **294 files pass**.
