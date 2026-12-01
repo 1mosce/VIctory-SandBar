@@ -4524,6 +4524,8 @@ struct CardPlan {
     /// With [`land_capture`]: its slots of the capture, and the run of the
     /// ring they are (given back by `Host::card_done`).
     capture: Option<(Capture, (u32, u32))>,
+    /// With [`land_diff`]: the card's diff of what its compare flagged.
+    diff: Option<land_diff::Plan>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -7428,6 +7430,8 @@ mod fill_wait;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+mod land_diff;
+pub(crate) use land_diff::asked as land_diff_asked;
 mod lazy;
 #[cfg(test)]
 mod membench;
@@ -8463,6 +8467,7 @@ impl Host {
             _fallback_uploads: fallback_uploads,
             upload_slot,
             capture: None,
+            diff: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. Prepare
         // the merged spans outside `CARD_WORK` so the lock is held only to
@@ -8570,6 +8575,7 @@ impl Host {
             any_compared.then(|| work.check.pop())
         };
         if let Some(cached_check) = check_prelude {
+            let mut diff = None;
             let Some(check) = cached_check.or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -8714,6 +8720,10 @@ impl Host {
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
+                    // What the compares flagged, diffed on the card (`land_diff`).
+                    if flown {
+                        diff = land_diff::record(list, &plan.ranges, differs_gpu);
+                    }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
                     list.cast()
@@ -8723,6 +8733,7 @@ impl Host {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
+            plan.diff = diff;
             plan.lists.push((true, check));
         }
         Some(plan)
@@ -8790,6 +8801,9 @@ impl Host {
         // Its captured pieces are merged (or it never ran).
         if let Some((_, run)) = plan.capture {
             work.ring.give_back(run);
+        }
+        if let Some(diff) = plan.diff {
+            land_diff::done(diff);
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -8983,6 +8997,14 @@ impl Host {
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
             fetch.had.landing(first);
         }
+        // Pieces from the card's diff ([`land_diff`]): offsets in the copy,
+        // where their changed dwords are, how many, the send they are as of.
+        let mut diffed: Vec<land_diff::Diffed> = Vec::new();
+        if land_diff::on()
+            && let Some(first) = plans.iter().map(|p| p.0.sent_as).min()
+        {
+            land_diff::landing(first);
+        }
         // SAFETY: the mapping of the results. The compares of these plans
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
@@ -9023,6 +9045,12 @@ impl Host {
                 captured.extend(this);
             }
         }
+        // For each piece a plan of these found differing: the newest one's
+        // diff, or why there is none ([`land_diff`]).
+        let diffs = match differs {
+            Some(differs) if land_diff::on() => land_diff::found(plans, differs),
+            _ => land_diff::Map::new(),
+        };
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -9075,6 +9103,10 @@ impl Host {
                             }
                             seen.insert((copy, lo, hi));
                             let piece = r.span.first + p;
+                            if let Some((at, count, after)) = diffs.get(&(copy, piece)).and_then(|f| land_diff::take(f, lo, hi)) {
+                                diffed.push((r.shadow.clone(), lo, hi, at, count, after));
+                                continue;
+                            }
                             let (from, to) = r.shadow.card_hashed(piece);
                             match captured.get(&(copy, piece)) {
                                 Some(&Some((bytes, after))) if from <= lo && hi <= to => {
@@ -9108,10 +9140,19 @@ impl Host {
                 .collect();
         }
         land::spent(land::stat::GATHER, gathering);
+        // Pieces from the card's diff go in first, as of their flights' ends
+        // as captured ones are (no piece is in both).
+        if !diffed.is_empty() {
+            land_diff::land(diffed);
+        }
         // Captured pieces go in first, with no fetch; what is fetched below is
         // what the card holds now, as new as any of them or newer.
         if !taken.is_empty() {
+            // (The CPU's sides these write, for later flights' diffs.)
+            let keys: Vec<(u64, u32)> =
+                if land_diff::on() { taken.iter().map(|(s, lo, ..)| (s.id(), s.card_piece_of(*lo))).collect() } else { Vec::new() };
             self.land_captured(taken);
+            land_diff::landed(keys.into_iter());
         }
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
@@ -9133,7 +9174,8 @@ impl Host {
         // With captures a later flight's pieces are merged as of its own
         // send (its `sent_as`), which may be older than a fetch's: notes
         // of sends after these flights' stay for those merges.
-        let noted = |after: u64| if land_capture() { after.min(behind) } else { after };
+        // (So with the card's diff, [`land_diff`].)
+        let noted = |after: u64| if land_capture() || land_diff::on() { after.min(behind) } else { after };
         if let Some(f) = fetch.as_mut() {
             // The preceding fetch and its CPU readers finished on this same
             // relay thread before this call; none refers to the old mapping now.
@@ -9302,6 +9344,8 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
+        // (The CPU's sides the fetched pieces wrote, for later flights' diffs.)
+        land_diff::landed(pieces.iter().map(|(shadow, lo, _, _)| (shadow.id(), shadow.card_piece_of(*lo))));
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(noted(after));
     }
@@ -16307,6 +16351,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         card_fills::line(frames);
+        land_diff::line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]

@@ -187,8 +187,25 @@ pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()
 
 impl CardCpu {
     fn private_enabled() -> bool {
+        // (Not with the card's diff of landings, which reads the CPU side from
+        // the card: `crate::host`'s `land_diff`.)
         (CPU_MIRROR_FILES.get().is_some() || crate::asked_for!("VICTORY_CARD_CPU_HEAP"))
-            && crate::host::own_sends() && !crate::host::upcheck::on()
+            && crate::host::own_sends() && !crate::host::upcheck::on() && !Self::diff_wants_shared()
+    }
+
+    /// [`CardCpu::private_enabled`]'s exception, said once when it applies.
+    fn diff_wants_shared() -> bool {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let wants = crate::host::land_diff_asked();
+        if wants && (CPU_MIRROR_FILES.get().is_some() || crate::asked_for!("VICTORY_CARD_CPU_HEAP")) {
+            SAID.call_once(|| {
+                tracing::info!(
+                    "CPU sides of copies in the card's memory in buffers the card reads, not private or file-backed \
+                     (VICTORY_LAND_GPU_DIFF reads them on the card)"
+                );
+            });
+        }
+        wants
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -8363,6 +8380,114 @@ impl Shadow {
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
+                self.note_landing(lo, hi);
+            }
+            put += merged;
+        }
+        put
+    }
+
+    /// [`Shadow::land_card`] of pieces the card diffed
+    /// (`crate::host::land_diff`): from and to (offsets in the copy), and the
+    /// dwords the card found changed there, as (offset in the copy, the
+    /// card's value), in order of their offsets. What is put is what
+    /// `land_card` would put of a fetched piece: the same rule
+    /// ([`crate::land::piece`]), the same bytes left out, but only over the
+    /// 32-byte blocks of title memory with a changed dword (those
+    /// [`crate::safecopy::merge`] reads), and the CPU's side read only there:
+    /// elsewhere the card's side and the CPU's side are alike, and the merge
+    /// would find nothing. Returns the bytes put into title memory.
+    ///
+    /// # Safety
+    /// The entries stay as they are during the call.
+    pub(crate) unsafe fn land_card_diff(&self, pieces: &[(usize, usize, &[[u32; 2]])], fetched_after: u64, notes: &mut crate::land::Notes) -> u64 {
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if pieces.is_empty() {
+            return 0;
+        }
+        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        let waiting = std::time::Instant::now();
+        let _merging = self.merge_read_pages(
+            (self.start as usize + from) / PAGE,
+            (self.start as usize + to).div_ceil(PAGE),
+        );
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let skip: Vec<(usize, usize)> = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            sent.near(fetched_after, from, to, &mut skip);
+            skip
+        };
+        let skip = if skip.is_empty() { skip } else { joined(skip) };
+        let start = self.start as usize;
+        let (mut blocks, mut parts, mut cut): (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<(usize, usize)>) = Default::default();
+        let mut now: Vec<u8> = Vec::new();
+        let mut put = 0;
+        for &(lo, hi, entries) in pieces {
+            if lo >= hi || hi > self.len as usize {
+                continue;
+            }
+            // The blocks of 32 bytes of title memory with a changed dword,
+            // as offsets from `lo`.
+            blocks.clear();
+            for &[at, _] in entries {
+                let at = at as usize;
+                if at + 4 <= lo || at >= hi {
+                    continue;
+                }
+                let block = ((start + at) & !31).saturating_sub(start);
+                let (a, b) = (block.max(lo), (block + 32).min(hi));
+                if a < b {
+                    blocks.push((a - lo, b - lo));
+                }
+            }
+            if blocks.is_empty() {
+                continue;
+            }
+            let blocks = joined(std::mem::take(&mut blocks));
+            // The card's bytes there: the CPU's side's, with the changed dwords.
+            now.clear();
+            now.resize(hi - lo, 0);
+            {
+                // SAFETY: inside the mapping (checked above), in a range
+                // declared and not done with, which no refresh writes; the
+                // title's bytes are kept out by the lock.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(lo), hi - lo) };
+                for &(a, b) in &blocks {
+                    now[a..b].copy_from_slice(&held[a..b]);
+                }
+            }
+            for &[at, value] in entries {
+                for (k, byte) in value.to_le_bytes().into_iter().enumerate() {
+                    let o = at as usize + k;
+                    if (lo..hi).contains(&o) {
+                        now[o - lo] = byte;
+                    }
+                }
+            }
+            // Of those, what is not left out.
+            parts.clear();
+            if skip.is_empty() {
+                parts.extend_from_slice(&blocks);
+            } else {
+                for &(a, b) in &blocks {
+                    outside_sorted_into(lo + a, lo + b, &skip, &mut cut);
+                    parts.extend(cut.iter().map(|&(x, y)| (x + a, y + a)));
+                }
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            // SAFETY: `now` is ours, `parts` lie in it; the CPU's side as in
+            // `land_card`. Where title memory is not mapped the CPU's side
+            // keeps what the card wrote, as before.
+            let merged = unsafe { crate::land::piece(start + lo, now.as_ptr(), self.data.add(lo), &parts, true, notes, self) };
+            self.walls_merged(hi - lo, merged as usize);
+            if merged > 0 {
+                self.check_gpu_ro_merge(start + lo, hi - lo, "land_card_diff");
                 self.note_landing(lo, hi);
             }
             put += merged;

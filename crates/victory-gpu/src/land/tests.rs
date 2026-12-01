@@ -213,6 +213,75 @@ fn a_piece_lands_what_the_card_wrote_in_its_parts() {
     }
 }
 
+/// What the card's diff lands (`Shadow::land_card_diff`: the changed dwords
+/// alone, `crate::host`'s `land_diff`) is what the whole piece fetched lands
+/// (`Shadow::land_card`): title memory and the CPU's side alike, wherever the
+/// piece begins and ends, with the title's own bytes beside the changes.
+#[test]
+fn a_diff_lands_what_the_whole_piece_lands() {
+    assert!(crate::safecopy::on());
+    let (one, two) = (Title::new(BLOCK), Title::new(BLOCK));
+    // (The copies are never let go: their CPU sides live as long.)
+    let held_one: &'static mut [u8] = Box::leak(vec![0u8; BLOCK].into_boxed_slice());
+    let held_two: &'static mut [u8] = Box::leak(vec![0u8; BLOCK].into_boxed_slice());
+    let a = crate::shadow::Shadow::unbacked(one.at as u64, held_one.as_mut_ptr(), BLOCK as u64, true);
+    let b = crate::shadow::Shadow::unbacked(two.at as u64, held_two.as_mut_ptr(), BLOCK as u64, true);
+    let mut random = Random(11);
+    for round in 0..200usize {
+        let base: Vec<u8> = (0..BLOCK).map(|_| random.next() as u8).collect();
+        let mut now = base.clone();
+        for _ in 0..random.next() % 40 {
+            let at = random.next() % BLOCK;
+            let n = (random.next() % 64).min(BLOCK - at);
+            for byte in &mut now[at..at + n] {
+                // (Some bytes written with what they held.)
+                if !random.next().is_multiple_of(4) {
+                    *byte = random.next() as u8;
+                }
+            }
+        }
+        let mut there = base.clone();
+        for _ in 0..random.next() % 60 {
+            there[random.next() % BLOCK] ^= 0x11;
+        }
+        let lo = random.next() % 3000;
+        let hi = (lo + 1 + random.next() % (BLOCK - lo)).min(BLOCK);
+        // SAFETY: the views; `kernel_will_write`'s rule for our own writes:
+        // the guard goes first. The CPU's sides are the copies' alone.
+        unsafe {
+            for title in [&one, &two] {
+                crate::watch::writing(title.at, BLOCK);
+                std::ptr::copy_nonoverlapping(there.as_ptr(), title.at as *mut u8, BLOCK);
+            }
+            std::ptr::copy_nonoverlapping(base.as_ptr(), held_one.as_mut_ptr(), BLOCK);
+            std::ptr::copy_nonoverlapping(base.as_ptr(), held_two.as_mut_ptr(), BLOCK);
+        }
+        // As the card's pass finds them: the dwords that differ, in order.
+        let entries: Vec<[u32; 2]> = (0..BLOCK / 4)
+            .filter(|&d| now[d * 4..d * 4 + 4] != base[d * 4..d * 4 + 4])
+            .map(|d| [(d * 4) as u32, u32::from_le_bytes([now[d * 4], now[d * 4 + 1], now[d * 4 + 2], now[d * 4 + 3]])])
+            .collect();
+        let mut notes = Notes::default();
+        // SAFETY: the entries and `now` stay as they are; the pieces lie in
+        // the copies.
+        let (by_diff, whole) = unsafe {
+            (a.land_card_diff(&[(lo, hi, &entries)], 0, &mut notes), b.land_card(&[(lo, hi, now.as_ptr() as usize + lo)], 0, &mut notes))
+        };
+        notes.flush();
+        // The merge's rule: the card's byte where it is new, else the title's.
+        let mut expect = there.clone();
+        for i in lo..hi {
+            if now[i] != base[i] {
+                expect[i] = now[i];
+            }
+        }
+        assert!(one.bytes() == expect, "round {round}");
+        assert_eq!(by_diff, whole, "round {round}");
+        assert!(held_one[..] == held_two[..], "round {round}");
+        assert!(one.bytes() == two.bytes(), "round {round}");
+    }
+}
+
 /// A piece whose title memory is away only while the runtime changes a
 /// mapping lands when that is done; where it stays away the copy's CPU side
 /// takes the card's bytes (`take`) or not.
