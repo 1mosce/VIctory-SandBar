@@ -231,6 +231,17 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_POOL_TIGHTEST=1`: a piece takes the tightest free range of its
+/// block instead of the lowest that fits. The lowest cut small pieces from a
+/// block's big ranges while its small holes stayed, so big textures found no
+/// range and a block's holes seldom joined into a whole block to give back
+/// (from VIctory-xmem ce61ce3a, by k-qno1: 1.1 to 1.9 GB free in blocks
+/// while new textures went without).
+fn tightest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TIGHTEST").is_some_and(|v| v == "1"))
+}
+
 /// The free ranges of a block: start and length, never two that touch.
 struct Ranges(BTreeMap<u64, u64>);
 
@@ -239,12 +250,30 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
+    /// A place for `len` bytes at a multiple of `align`: the tightest
+    /// ([`tightest`]: the free range with the least left over, the lowest
+    /// such on a tie, an exact fit ending the look), else the lowest.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        self.take_by(len, align, tightest())
+    }
+
+    fn take_by(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            // Ascending starts: a strict less keeps the lowest on a tie.
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+            if !tight || left == 0 {
+                break;
+            }
+        }
+        let (_, start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -1632,6 +1661,33 @@ mod tests {
         assert!(!small(4096, false));
         assert!(std::ptr::eq(pool_for(4096, true).0, &SMALL));
         assert!(std::ptr::eq(pool_for(64 << 10, true).0, &TEXTURES));
+    }
+
+    /// With `VICTORY_POOL_TIGHTEST` a piece takes the free range with the
+    /// least left over (the lowest on a tie), so a big range stays whole.
+    #[test]
+    fn the_tightest_range_keeps_the_big_one_whole() {
+        // Free: [0, 100) a hole, [200, 1024) the rest.
+        let holes = || {
+            let mut r = Ranges::new(1024);
+            assert_eq!(r.take(200, 4), Some(0));
+            r.give(0, 100);
+            r
+        };
+        let mut lowest = holes();
+        assert_eq!(lowest.take_by(60, 4, false), Some(0));
+        assert_eq!(lowest.take_by(800, 4, false), Some(200));
+        let mut tight = holes();
+        assert_eq!(tight.take_by(60, 4, true), Some(0), "the hole is the tightest");
+        assert_eq!(tight.take_by(824, 4, true), Some(200), "an exact fit");
+        assert_eq!(tight.take_by(40, 4, true), Some(60));
+        assert_eq!(tight.take_by(4, 4, true), None);
+        // Two ranges as tight: the lowest.
+        let mut tie = Ranges::new(1024);
+        assert_eq!(tie.take(1024, 4), Some(0));
+        tie.give(0, 50);
+        tie.give(500, 50);
+        assert_eq!(tie.take_by(20, 4, true), Some(0));
     }
 
     #[test]
