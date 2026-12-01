@@ -922,6 +922,7 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
 pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     let (window, bias, heap) = take(start, len)?;
     COUNTS[BUFFERS].fetch_add(1, Relaxed);
+    note_kind(&BUFFER_TILES, start, len);
     Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None })
 }
 
@@ -930,12 +931,106 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
 pub(crate) fn texture(start: u64, len: u64) -> Option<u64> {
     let (window, offset, _) = take(start, len)?;
     COUNTS[TEXTURES].fetch_add(1, Relaxed);
+    note_kind(&TEXTURE_TILES, start, len);
     Some(window.gpu + offset)
 }
 
 /// A texture of the mirror's was detiled anew ([`texture`]).
 pub(crate) fn detiled() {
     COUNTS[DETILED].fetch_add(1, Relaxed);
+}
+
+/// `VICTORY_POOL_TILE_KINDS=1` (off by default): [`kinds_line`], what the
+/// pool's mirror tiles were taken for. It tells how much of the card's
+/// memory the mirror spends on raw texture bytes (a texture there is held
+/// twice on the card: its tiles and the detiled texture) and how much of that
+/// shaders write, which only the card has (`POOL_BACK=0`): the rest could be
+/// detiled from title memory instead, with no tiles.
+fn kinds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TILE_KINDS").is_some_and(|v| v == "1"))
+}
+
+/// The pool's tiles ever taken for textures and for buffers or views (tile
+/// numbers from the pool's start, as ranges), with [`kinds_on`].
+static TEXTURE_TILES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+static BUFFER_TILES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// `[start, start + len)` was taken over the pool's mirror for `kind`.
+fn note_kind(kind: &Mutex<BTreeMap<usize, usize>>, start: u64, len: u64) {
+    if !kinds_on() {
+        return;
+    }
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (start, end) = (start as usize, (start + len) as usize);
+    if start < made.at || end > made.at + made.len || start >= end {
+        return;
+    }
+    let (from, to) = ((start - made.at) / TILE, (end - made.at).div_ceil(TILE));
+    insert(&mut kind.lock().unwrap_or_else(|e| e.into_inner()), from, to);
+}
+
+/// MB of the pool's committed tiles by what they were taken for: textures
+/// alone (and of those, tiles shaders were declared to write), buffers or
+/// views alone, both, neither.
+#[derive(Debug, Default, PartialEq)]
+struct Kinds {
+    committed: usize,
+    textures: usize,
+    textures_written: usize,
+    buffers: usize,
+    both: usize,
+}
+
+/// [`Kinds`] of the committed tile runs `runs`, given the kinds' tile ranges
+/// and whether a tile was written by shaders.
+fn kinds_of(runs: &[(usize, usize)], textures: &BTreeMap<usize, usize>, buffers: &BTreeMap<usize, usize>, written: impl Fn(usize) -> bool) -> Kinds {
+    let mut k = Kinds::default();
+    for &(from, to) in runs {
+        for tile in from..to {
+            k.committed += 1;
+            match (meets(textures, tile, tile + 1), meets(buffers, tile, tile + 1)) {
+                (true, true) => k.both += 1,
+                (true, false) => {
+                    k.textures += 1;
+                    if written(tile) {
+                        k.textures_written += 1;
+                    }
+                }
+                (false, true) => k.buffers += 1,
+                (false, false) => {}
+            }
+        }
+    }
+    k
+}
+
+/// The line of [`kinds_on`].
+fn kinds_line() {
+    if !kinds_on() {
+        return;
+    }
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let runs = made.committed_runs(0, made.len.div_ceil(TILE));
+    let textures = TEXTURE_TILES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let buffers = BUFFER_TILES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let k = kinds_of(&runs, &textures, &buffers, |tile| meets(&gpu, made.at + tile * TILE, made.at + (tile + 1) * TILE));
+    let mb = |tiles: usize| (tiles * TILE) as f64 / f64::from(1 << 20);
+    tracing::info!(
+        "pool mirror tiles by kind (VICTORY_POOL_TILE_KINDS): {:.0} MB committed: textures alone {:.0} MB ({:.0} MB of it shaders write, {:.0} MB only streamed or the CPU's), buffers or views alone {:.0} MB, both {:.0} MB, neither {:.0} MB",
+        mb(k.committed),
+        mb(k.textures),
+        mb(k.textures_written),
+        mb(k.textures - k.textures_written),
+        mb(k.buffers),
+        mb(k.both),
+        mb(k.committed - k.textures - k.buffers - k.both),
+    );
 }
 
 /// Whether `[start, start + len)` lies in the mirror (made, in the arena).
@@ -1738,6 +1833,7 @@ pub(crate) fn line(frames: f64) {
     let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept, send_us, pool_back_us, plan_us, take_us, record_us, parts, made_copy, made_out, skipped, skipped_bytes, guard_pool, guard_else, r0, b0, u0, r1, b1, u1, r2, b2, u2] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     census_write();
+    kinds_line();
     if pool_on() {
         tracing::info!("refreshes elsewhere that copied, per frame, by 64 MiB of address:{}", elsewhere_line(frames));
         tracing::info!(
@@ -1813,6 +1909,20 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Committed tiles are told apart by what they were taken for, and
+    /// texture tiles by whether shaders write them.
+    #[test]
+    fn the_pools_tiles_are_counted_by_kind() {
+        let set = |r: &[(usize, usize)]| r.iter().copied().collect::<BTreeMap<_, _>>();
+        // Tiles 0..10 committed, 20..22 too.
+        let runs = [(0, 10), (20, 22)];
+        // Textures over 0..6 (5 written by shaders), buffers over 4..8 and 20..21.
+        let k = kinds_of(&runs, &set(&[(0, 6)]), &set(&[(4, 8), (20, 21)]), |tile| tile == 1 || tile == 4);
+        assert_eq!(k, Kinds { committed: 12, textures: 4, textures_written: 1, buffers: 3, both: 2 });
+        assert_eq!(kinds_of(&[], &set(&[(0, 6)]), &set(&[]), |_| true), Kinds::default());
+    }
+
 
     #[test]
     fn ranges_join_when_they_touch_or_overlap() {
