@@ -782,7 +782,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **trustno1-coder**, who maintained the NVIDIA fork this project continues,
+- **trustno1-coder**, who maintains the
+  [NVIDIA fork](https://codeberg.org/TrustNo1-Coder/VIctory-NVIDIA) this project continues,
   and everyone who sent it pull requests: everything above the memory model.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of that work since 2026-11-26, and through it:
