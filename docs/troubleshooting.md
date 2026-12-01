@@ -1,7 +1,7 @@
 # Troubleshooting
 
 The questions asked most often in the issues, with the answers given there.
-Before opening a new issue at `<SandBar repository URL>`, update to the latest
+Before opening a new issue at `https://github.com/remijn/VIctory-SandBar`, update to the latest
 release (or build the latest `main`) and look for your error below. Many crashes reported on older releases are
 already fixed.
 
@@ -12,7 +12,7 @@ guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get
 there.
 
 - **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
-  `victory-nvidia-play-<date>-<time>-<number>.log`. The window shows its path
+  `victory-sandbar-play-<date>-<time>-<number>.log`. The window shows its path
   on the `Log: ...` line at the start.
 - **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and
   the newest `victory-<date>-<time>-<number>.crash.log` in

@@ -80,9 +80,11 @@ Leaving out the pool's copy-back also uses about 700 MB less video memory than
 with it. These numbers are from one machine; do not read them as a promise for
 other PCs.
 
-**Tested only with the Series S profile.** Card pools on the Series X profile
-hung a PC once in early testing, so the Series X profile with the memory model
-is untested and unsupported for now. Card pools need resizable BAR on; without
+**Tested only with the Series S profile.** The Series X profile gets its own
+sizes (its write-combined GPU pool is 2199 MiB, which the pool mirror takes;
+the 185 MiB reservation is the same on both), but it has not been measured with
+the memory model yet: card pools on it hung a PC once in early testing, before
+the fixes the model has now. Treat the Series X profile as untested. Card pools need resizable BAR on; without
 it the log says so and that part is made as before (that fallback is
 untested).
 
@@ -93,7 +95,7 @@ only.
 ## Reporting a problem
 
 Report problems, send pull requests and ask questions at VIctory-SandBar's own
-repository, `<SandBar repository URL>` (not published yet), after searching its
+repository, `https://github.com/remijn/VIctory-SandBar`, after searching its
 open and closed issues. If you suspect the memory model, turn its switches off
 one at a time (see
 [docs/memory.md](docs/memory.md#defaults-and-turning-one-off)) and say which
@@ -105,8 +107,8 @@ one made the difference.
 > look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    `victory-sandbar-play-<date>-<time>-<number>.log` (from `victory.exe`) or
+>    `victory-sandbar-<date>-<time>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
 > 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
 >    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
@@ -753,8 +755,8 @@ to check memory on systems with 32 GB of RAM or GPUs with 8 GB of VRAM.
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **The maintainer of the NVIDIA fork this project continues**, and everyone
-  who sent it pull requests: everything above the memory model.
+- **trustno1-coder**, who maintained the NVIDIA fork this project continues,
+  and everyone who sent it pull requests: everything above the memory model.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of that work since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its

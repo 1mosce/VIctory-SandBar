@@ -307,7 +307,7 @@ lines for both) are the layer's own behaviour from before; `VICTORY_SUBMIT_FRAME
 is stricter still (the present waits until its own frame is sent). Turning
 one off is the first thing to try if you suspect the memory model for a
 problem, one switch at a time, and say which one made the difference when you
-report it at `<SandBar repository URL>` (not published yet).
+report it at `https://github.com/remijn/VIctory-SandBar`.
 
 The script launcher `scripts\play-nvidia.ps1` starts `victory run` with its
 own list of settings, which does **not** include the memory model. To try it
@@ -376,9 +376,11 @@ layer's submitting thread and on the card.
 
 ## Known limits and open work
 
-- **Tested only with the Series S profile.** Card pools on the Series X
-  profile hung a PC once in early testing, so the Series X profile with the
-  memory model is untested and unsupported for now.
+- **Tested only with the Series S profile.** The Series X profile gets its own
+  sizes: `victory play` gives the pool mirror the Series X pool's 2199 MiB
+  (Series S: 1277); the 185 MiB reservation card pools split is the same size
+  on both. It has not been measured with the memory model yet: card pools on it
+  hung a PC once in early testing, before the fixes the model has now.
 - **Resizable BAR is required for card pools.** Without it they are not made
   and the reservation falls back to how it was made before; that fallback is
   untested.

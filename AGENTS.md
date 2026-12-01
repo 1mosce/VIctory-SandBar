@@ -12,25 +12,25 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 **Which repository (required, not optional)**
 
-- **Everything goes to VIctory-SandBar's own repository** (`<SandBar repository URL>`; not published yet). VIctory-SandBar is the upstream: crashes, broken graphics, shaders, DLSS, frame generation, the F1 menu, input, audio, launchers, start-up, the memory model and every other problem or change is searched, reported and fixed there, with the rules below. There is no other upstream to send issues or pull requests to.
-- In the commands below, `<SandBar>` stands for that repository's `owner/name`. Until it is published there is nowhere to search or post: tell your user so instead of picking another repository.
+- **Everything goes to VIctory-SandBar's own repository** (`https://github.com/remijn/VIctory-SandBar`). VIctory-SandBar is the upstream: crashes, broken graphics, shaders, DLSS, frame generation, the F1 menu, input, audio, launchers, start-up, the memory model and every other problem or change is searched, reported and fixed there, with the rules below. There is no other upstream to send issues or pull requests to.
+- The commands below use `-R remijn/VIctory-SandBar` (or `--repo`). Never search, file or comment in another repository instead.
 - For a problem that may come from the memory model (card pools, heap hooks, the pool mirror and the rest, see `docs/memory.md`), say whether it goes away with those switches off, and add the `memory` label when it does.
 
 **Every time you start, and after every update of `main` (required, not optional)**
 
 - **Read this file again from the latest `main`.** These rules change; following an old copy is not an excuse.
-- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R <SandBar> --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
+- **Close your own issues and pull requests that are no longer relevant.** List them (`gh issue list` and `gh pr list`, each with `-R remijn/VIctory-SandBar --author "@me" --state open`). Close each one that `main` or a release has fixed, another merged pull request has replaced, that no longer happens on the latest release, or that is an exact duplicate (see "Duplicates" below). When you close one, say why in one line and link what replaced or fixed it. As with every close, show your user the list first.
 
 **Before writing code**
 
-1. Fetch the latest `main` of VIctory-SandBar's repository (`<SandBar repository URL>`) and check that the problem still exists on its latest `main`.
+1. Fetch the latest `main` of VIctory-SandBar's repository (`https://github.com/remijn/VIctory-SandBar`) and check that the problem still exists on its latest `main`.
 2. Search the open and closed issues and pull requests by issue number, symptom, and function or `VICTORY_*` name:
-   - `gh search prs --repo <SandBar> "<words>"`
-   - `gh search issues --repo <SandBar> "<words>"`
+   - `gh search prs --repo remijn/VIctory-SandBar "<words>"`
+   - `gh search issues --repo remijn/VIctory-SandBar "<words>"`
 3. List the open pull requests that change the same main file. This takes about half a minute and can miss files in very large pull requests. In Bash:
-   `gh pr list -R <SandBar> --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
+   `gh pr list -R remijn/VIctory-SandBar --state open --limit 1000 --json number,title,files --jq '.[] | select(any(.files[]; .path == "<path>")) | "\(.number) \(.title)"'`
 4. **Stop and tell your user if an open pull request covers the same problem, or someone has claimed the issue.** Suggest testing or reviewing that work. Only suggest a competing pull request if you can say exactly what the existing one gets wrong. Sharing a file isn't enough reason to stop, but list that pull request as related.
-5. List your user's open pull requests (`gh pr list -R <SandBar> --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
+5. List your user's open pull requests (`gh pr list -R remijn/VIctory-SandBar --author "@me" --limit 100 --json number,title,mergeable`). Update any that conflict with `main`, and close any that are no longer needed, before opening another.
 
 **Making the change**
 
@@ -72,7 +72,7 @@ These rules are for contributors' agents. The maintainer's own workflow is their
 
 Every issue and pull request must carry accurate labels: one type label and every area label that applies, and none that don't. Most contributors can't add labels directly, so put them as `[tags]` at the start of the title. A bot turns each tag that matches a label into that label and takes it out of the title.
 
-- Use only names from the list: `gh label list -R <SandBar> --limit 100`.
+- Use only names from the list: `gh label list -R remijn/VIctory-SandBar --limit 100`.
 - **Issue type**, the same labels the matching form adds: `bug` and `crash` for a crash or freeze, `bug` and `rendering` for broken graphics, `performance`, `enhancement` for a feature request, `report` for test results with nothing to fix, or `documentation` or `question`. The forms add these for you. With `gh issue create`, put them in the title.
 - **Pull request type** (exactly one): `pr-fix`, `pr-feature`, `pr-performance`, `pr-diagnostics`, `pr-docs`, `pr-refactor` or `pr-tests`.
 - **Areas** (every one that applies, for issues and pull requests): `rendering`, `lighting`, `shaders`, `dlss`, `frame-generation`, `memory`, `audio`, `startup`, `cutscene`, `input`, `linux-proton`, `series-s`, and the GPU makers `NVIDIA`, `AMD` and `INTEL` when the problem or change is specific to one. Use `RAYTRACING` when it's about ray tracing.

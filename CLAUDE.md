@@ -8,7 +8,7 @@ AGENTS.md describes. Most problems have already been reported, and many already 
 waiting. These rules are required, not optional:
 
 - **Which repository:** this is VIctory-SandBar, and its own repository
-  (`<SandBar repository URL>`, not published yet) is the upstream. Every issue and pull
+  (`https://github.com/remijn/VIctory-SandBar`) is the upstream. Every issue and pull
   request is searched and filed there. See "Which repository" in AGENTS.md.
 
 - **Exactly the same problem already open:** don't open a new issue or pull request. Add your
