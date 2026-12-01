@@ -2069,6 +2069,34 @@ mod tests {
         assert_eq!(get("VICTORY_FRAMEGEN"), Some("1"));
     }
 
+    /// The memory model's settings, as the launchers had them, are in every
+    /// plain start, Series X and S alike (the pool mirror's size aside, which
+    /// each profile's own test checks).
+    #[test]
+    fn a_plain_start_has_the_memory_models_settings() {
+        let mut series_s = options();
+        series_s.series_s = true;
+        for (o, profile) in [(options(), "Series X"), (series_s, "Series S")] {
+            let (s, _) = settings(&o, &[], Some(Path::new("x")));
+            for (k, v) in [
+                ("VICTORY_CARD_POOLS", "185:38:47"),
+                ("VICTORY_HEAP_HOOKS", "1"),
+                ("VICTORY_CARD_FILLS", "1"),
+                ("VICTORY_ARENA_UPLOAD", "1"),
+                ("VICTORY_LAND_IN_PLACE", "2"),
+                ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
+                ("VICTORY_POOL_BACK", "0"),
+                ("VICTORY_NO_GUARDS", "1"),
+                ("VICTORY_COMING_AT_SUBMIT", "1"),
+                ("VICTORY_SUBMIT_FRAMES", "2"),
+                ("VICTORY_SUBMIT_DEPTH", "128"),
+            ] {
+                assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
+            }
+            assert!(s.contains_key("VICTORY_POOL_MIRROR"), "{profile}");
+        }
+    }
+
     #[test]
     fn what_the_menu_saved_goes_over_the_options() {
         let menu = parse_menu(
