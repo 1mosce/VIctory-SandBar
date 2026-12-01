@@ -485,6 +485,11 @@ fn virtual_alloc_traced(
         // unused: let go behind `xmem`'s back, its books would be wrong.)
         victory_gpu::cardpool::abandon();
     }
+    // Card pools asked for this reservation and not made: the player is told.
+    #[cfg(windows)]
+    if base.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        victory_gpu::cardpool::report_if_unmade(size as u64);
+    }
     // A committed write-combined allocation asked for whole in the card's
     // memory mapped for the CPU (`victory_gpu::cardpool::allocate`,
     // `VICTORY_CARD_WC_POOL`).

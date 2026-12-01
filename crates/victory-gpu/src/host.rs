@@ -1709,6 +1709,7 @@ fn create() -> anyhow::Result<Host> {
                     .is_ok()
             {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
+                let _ = ADAPTER_NAME.set(format!("{name} ({} MB of its own memory)", own >> 20));
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
@@ -1875,6 +1876,15 @@ impl Host {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
+/// The card the host device was made on, as said when it was chosen (for
+/// messages to the player).
+static ADAPTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// [`ADAPTER_NAME`], or "unknown".
+pub(crate) fn adapter_name() -> String {
+    ADAPTER_NAME.get().cloned().unwrap_or_else(|| "unknown".to_owned())
+}
+
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {

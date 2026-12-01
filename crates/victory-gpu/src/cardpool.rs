@@ -169,6 +169,72 @@ pub(crate) fn front_refreshed(shadow: &crate::shadow::Shadow, from: usize, to: u
     e.1 += bytes;
 }
 
+/// Why card pools last gave up making the reservation (for [`report_if_unmade`]).
+static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn failed(why: &str) {
+    *FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
+}
+
+/// The issue form for memory-model problems, with a title filled in.
+const REPORT_URL: &str = "https://github.com/SandBar-developer/VIctory-SandBar/issues/new?template=0-memory.yml&title=%5Bmemory%5D%20Card%20pools%20(resizable%20BAR)%20not%20made";
+
+/// The title's reservation of `size` bytes is made: if it is the one card
+/// pools were asked for and they were not made (every try failed), the
+/// player is told once, in a message box on a thread of its own (the game
+/// goes on without card pools), with what failed and a way to report it:
+/// the resizable BAR placement is new and may be unstable on other cards
+/// and drivers. `VICTORY_CARD_POOLS_POPUP=0`: the log only.
+pub fn report_if_unmade(size: u64) {
+    use std::sync::atomic::AtomicBool;
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    let made = POOL.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let popup = std::env::var_os("VICTORY_CARD_POOLS_POPUP").is_none_or(|v| v != "0");
+    if !should_report(asked().map(|a| a.0), size, made, popup, SHOWN.load(Relaxed)) || SHOWN.swap(true, Relaxed) {
+        return;
+    }
+    let why = FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| "unknown (see the log)".to_owned());
+    tracing::warn!(why, "card pools: not made; the game goes on without them (told in a message box; VICTORY_CARD_POOLS_POPUP=0: not)");
+    let log = std::env::var("VICTORY_LOG_FILE").unwrap_or_else(|_| r"%LOCALAPPDATA%\victory\logs (the newest victory-sandbar-play-*.log)".to_owned());
+    let text = report_text(&why, &crate::host::adapter_name(), &log);
+    let _ = std::thread::Builder::new().name("victory-card-pools-report".into()).spawn(move || {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, caption) = (wide(&text), wide(REPORT_CAPTION));
+        // SAFETY: NUL-terminated strings; no owner window.
+        let choice = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) };
+        if choice == IDYES {
+            let _ = std::process::Command::new("cmd").args(["/c", "start", "", REPORT_URL]).spawn();
+        }
+    });
+}
+
+/// The message box's caption.
+const REPORT_CAPTION: &str = "VIctory-SandBar: card pools not made";
+
+/// Whether the player is told card pools were not made: card pools were asked
+/// for a reservation of `asked` bytes, the title's reservation of `size` bytes
+/// is that one, it was not `made`, the `popup` is wanted and not `shown` yet.
+fn should_report(asked: Option<u64>, size: u64, made: bool, popup: bool, shown: bool) -> bool {
+    asked == Some(size) && !made && popup && !shown
+}
+
+/// The message box's text: what failed (`why`), the card (`gpu`) and the log
+/// to attach (`log`), and how to report it.
+fn report_text(why: &str, gpu: &str, log: &str) -> String {
+    format!(
+        "VIctory-SandBar could not put the game's write-combined memory in the graphics card's memory \
+         through resizable BAR (card pools).\n\n\
+         What failed: {why}\n\
+         Graphics card: {gpu}\n\n\
+         The game keeps running without card pools (a little slower). This placement is new and may be \
+         unstable on some cards and drivers, so a report helps.\n\n\
+         Press Ctrl+C now to copy this text, then choose Yes to open the report form and paste it there, \
+         with the log file:\n{log}\n\n\
+         Open the report form now?"
+    )
+}
+
 /// One reservation made so.
 #[allow(dead_code)] // (the heaps are held for the process's life; the copies' half reads them)
 pub struct Pool {
@@ -400,6 +466,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
     }
     let Some(host) = crate::host::host() else {
         tracing::warn!("card pools: no device yet when the title asked for its reservation; made as always (VICTORY_CARD_POOLS)");
+        failed("no D3D12 device yet when the title asked for its reservation");
         return None;
     };
     let device = &host.device;
@@ -436,6 +503,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
             Ok(made) => made,
             Err(e) => {
                 tracing::warn!(%e, "card pools: no heap in the card's memory mapped for the CPU (GPU upload heaps need a resizable BAR); made as always");
+                failed(&format!("no heap in the card's memory mapped for the CPU (GPU upload heaps need resizable BAR on): {e}"));
                 return None;
             }
         };
@@ -445,6 +513,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
                 "card pools: the card's memory is mapped above the title's window (high-entropy address randomisation is on: \
                  /HIGHENTROPYVA:NO turns it off); made as always"
             );
+            failed(&format!("the card's memory was mapped at {at:#x}, above the title's address window"));
             return None;
         }
         let back = total - lead - front;
@@ -487,6 +556,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
         holds.push(hold);
     }
     tracing::warn!("card pools: no range with room behind in {TRIES} heaps; made as always");
+    failed(&format!("no address range with room behind it in {TRIES} tries"));
     None
 }
 
@@ -605,6 +675,7 @@ pub fn abandon() {
         // SAFETY: mapped when made.
         unsafe { pool.front_buffer.Unmap(0, None) };
         tracing::warn!(base = format_args!("{:#x}", pool.base), "card pools: the back could not be reserved behind the front; made as always");
+        failed("the reservation's part behind the card memory could not be reserved (another allocation took the range)");
     }
 }
 
@@ -1011,5 +1082,64 @@ mod tests {
         ));
         // SAFETY: mapped above.
         unsafe { cpu.Unmap(0, None) };
+    }
+}
+
+/// The card pools' report to the player ([`report_if_unmade`]), without a
+/// device, a window or the environment: when it is made, what it says, and
+/// where it sends the player.
+#[cfg(test)]
+mod report_tests {
+    use super::{REPORT_CAPTION, REPORT_URL, report_text, should_report};
+
+    const SIZE: u64 = 185 << 20;
+
+    #[test]
+    fn told_only_when_the_asked_reservation_was_not_made() {
+        assert!(should_report(Some(SIZE), SIZE, false, true, false));
+        // made after all: nothing to tell
+        assert!(!should_report(Some(SIZE), SIZE, true, true, false));
+        // another reservation of the title's, or card pools not asked for
+        assert!(!should_report(Some(SIZE), 100 << 20, false, true, false));
+        assert!(!should_report(None, SIZE, false, true, false));
+    }
+
+    #[test]
+    fn told_once_and_not_when_switched_off() {
+        // VICTORY_CARD_POOLS_POPUP=0
+        assert!(!should_report(Some(SIZE), SIZE, false, false, false));
+        // already shown this run
+        assert!(!should_report(Some(SIZE), SIZE, false, true, true));
+    }
+
+    #[test]
+    fn the_text_says_what_failed_on_which_card_and_where_the_log_is() {
+        let text = report_text("no heap in the card's memory", "NVIDIA GeForce RTX 3080 (10052 MB of its own memory)", r"C:\logs\victory-sandbar-play-1.log");
+        assert!(text.contains("What failed: no heap in the card's memory\n"));
+        assert!(text.contains("Graphics card: NVIDIA GeForce RTX 3080 (10052 MB of its own memory)\n"));
+        assert!(text.contains(concat!("\n", r"C:\logs\victory-sandbar-play-1.log", "\n")));
+        assert!(text.contains("resizable BAR"));
+        assert!(text.contains("Ctrl+C"));
+        assert!(text.ends_with("Open the report form now?"));
+    }
+
+    #[test]
+    fn the_text_has_no_stray_indentation_or_line_breaks() {
+        let text = report_text("x", "y", "z");
+        // (A string continued with `\` drops the next line's spaces; a broken
+        // one keeps them in the middle of a sentence.)
+        assert!(!text.contains("  "), "double spaces: {text:?}");
+        assert!(!text.lines().any(|l| l.starts_with(' ')), "an indented line: {text:?}");
+        // the paragraphs: intro, what failed + card, what happens, how to report with the log, the question
+        assert_eq!(text.split("\n\n").count(), 5, "{text:?}");
+    }
+
+    #[test]
+    fn the_report_goes_to_sandbars_memory_form() {
+        assert!(REPORT_URL.starts_with("https://github.com/SandBar-developer/VIctory-SandBar/issues/new?"));
+        assert!(REPORT_URL.contains("template=0-memory.yml"));
+        // a URL a browser takes as it is: no spaces or raw brackets
+        assert!(!REPORT_URL.contains(' ') && !REPORT_URL.contains('[') && !REPORT_URL.contains(']'));
+        assert!(REPORT_CAPTION.contains("card pools"));
     }
 }
