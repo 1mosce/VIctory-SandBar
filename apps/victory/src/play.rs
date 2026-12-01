@@ -177,6 +177,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // The heap pass waited for at submission, not at the title's list close.
     // Not with VICTORY_SUBMIT_SPLIT: the two together glitched (2026-12-01).
     ("VICTORY_COMING_AT_SUBMIT", "1"),
+    // The title may present while the frame before is still in our line
+    // (one frame more ahead than before), its own fences pacing it as on the
+    // console: the image held; the title's wait at presents went from 11.8
+    // ms a frame to none (2026-12-01). With room in the line for it.
+    ("VICTORY_SUBMIT_FRAMES", "2"),
+    ("VICTORY_SUBMIT_DEPTH", "128"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
