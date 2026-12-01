@@ -1,5 +1,7 @@
 # VIctory-NVIDIA
 
+> The README VIctory-NVIDIA keeps from its base (foxhound), kept in VIctory-SandBar for reference; this fork's own is [README.md](../README.md).
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. VIctory-NVIDIA is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
