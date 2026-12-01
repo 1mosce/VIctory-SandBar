@@ -2874,17 +2874,24 @@ pub(crate) fn nothing_put(block: usize) -> bool {
     count.load(Relaxed) < crate::titlewrite::MOST && count.fetch_add(1, Relaxed) < crate::titlewrite::MOST
 }
 
+/// The addresses the title shows the 64 KiB block at `at` at (`pages_of`,
+/// given the block's first byte), or the block's own if none is known.
+fn views_of_block(at: usize, pages_of: impl FnOnce(usize) -> Vec<usize>) -> Vec<usize> {
+    let page = at / BLOCK * BLOCK;
+    let mut views = pages_of(page);
+    if views.is_empty() {
+        views.push(page);
+    }
+    views
+}
+
 /// Descriptor heap hooks (`crate::heap_hooks`): the 64 KiB block of title
 /// memory at `at` was written through our own view of its page, with no
 /// fault. It is told as written at every address the title shows the page
 /// at, as [`put_beside`] tells it: the guard stays, the block is no longer
 /// known by its bit, and the next asking takes it.
 pub(crate) fn written_beside(at: usize) {
-    let page = at / BLOCK * BLOCK;
-    let mut views = crate::inplace::pages_of(page);
-    if views.is_empty() {
-        views.push(page);
-    }
+    let views = views_of_block(at, crate::inplace::pages_of);
     for &view in &views {
         BESIDE.set(view / BLOCK);
         arena_due(view / BLOCK);
@@ -2901,11 +2908,7 @@ pub(crate) fn written_beside(at: usize) {
 /// is ([`landed_beside`]): the guard stays, the block stays known by its bit,
 /// and a copy over it takes those parts, not the block ([`written_beside`]).
 pub(crate) fn written_beside_parts(at: usize, parts: u16) {
-    let page = at / BLOCK * BLOCK;
-    let mut views = crate::inplace::pages_of(page);
-    if views.is_empty() {
-        views.push(page);
-    }
+    let views = views_of_block(at, crate::inplace::pages_of);
     {
         let mut j = journal_mut();
         let now = next_asking();
@@ -3789,7 +3792,7 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // its writers tell it (the arena's writers, our own landings). The heaps
     // keep theirs: their records are found by them (without, the frame
     // broke and the heaps' sweep took 1.4 s a frame).
-    if no_guards() && !in_heaps(start, end) && !in_card_pools(start, end) {
+    if left_unguarded(no_guards(), || in_heaps(start, end), || in_card_pools(start, end)) {
         return Some(Vec::new());
     }
     // (Blocks written through our view by the heap hooks are told first.)
@@ -4056,6 +4059,14 @@ fn in_card_pools(start: usize, end: usize) -> bool {
     return false;
 }
 
+/// Whether view memory is left unguarded ([`guard_parts`]): with
+/// `VICTORY_NO_GUARDS` (`no_guards`), unless it touches a heap of descriptors
+/// or the card pools' reservation, which keep theirs. The two are asked in
+/// that order, and only with the switch on.
+fn left_unguarded(no_guards: bool, in_heaps: impl FnOnce() -> bool, in_card_pools: impl FnOnce() -> bool) -> bool {
+    no_guards && !in_heaps() && !in_card_pools()
+}
+
 /// Whether `[start, end)` touches a heap of descriptors: a placed
 /// shader-visible one, or the hooked one.
 fn in_heaps(start: usize, end: usize) -> bool {
@@ -4064,6 +4075,11 @@ fn in_heaps(start: usize, end: usize) -> bool {
         return true;
     }
     let (base, len) = crate::heap_hooks::hooked_heap();
+    meets_heap(base, len, start, end)
+}
+
+/// Whether `[start, end)` meets the `len` bytes at `base` (none: `len` 0).
+fn meets_heap(base: usize, len: usize, start: usize, end: usize) -> bool {
     len != 0 && start < base + len && base < end
 }
 
@@ -8416,5 +8432,51 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+/// Which view memory the guards keep, and the views of a block the heap
+/// hooks tell, without the switches or the title's mappings.
+#[cfg(test)]
+mod guard_choice_tests {
+    use super::{BLOCK, left_unguarded, meets_heap, views_of_block};
+
+    #[test]
+    fn without_guards_only_the_heaps_and_the_card_pools_keep_theirs() {
+        let never = || -> bool { panic!("asked with the guards on") };
+        // the guards on: nothing else is asked
+        assert!(!left_unguarded(false, never, never));
+        // off: memory that is neither
+        assert!(left_unguarded(true, || false, || false));
+        // a heap of descriptors keeps its guards, and the card pools are not asked
+        assert!(!left_unguarded(true, || true, never));
+        // the card pools' reservation keeps its guards
+        assert!(!left_unguarded(true, || false, || true));
+    }
+
+    #[test]
+    fn a_range_meets_the_hooked_heap_by_any_byte() {
+        let (base, len) = (0x5b3f_0000, 27 << 20);
+        assert!(meets_heap(base, len, base, base + 1));
+        assert!(meets_heap(base, len, base - 1, base + 1));
+        assert!(meets_heap(base, len, base + len - 1, base + len));
+        assert!(meets_heap(base, len, 0, usize::MAX));
+        assert!(!meets_heap(base, len, base - 0x1000, base), "ends where it begins");
+        assert!(!meets_heap(base, len, base + len, base + len + 1), "begins where it ends");
+        assert!(!meets_heap(base, 0, base, base + 1), "none hooked");
+    }
+
+    #[test]
+    fn a_block_written_beside_is_told_at_its_views_or_its_own_address() {
+        let at = 0x5b3f_0000 + 3 * BLOCK + 0x1234;
+        let page = at / BLOCK * BLOCK;
+        // asked with the block's first byte
+        let views = views_of_block(at, |p| {
+            assert_eq!(p, page);
+            vec![page, 0x2_0000_0000 + 3 * BLOCK]
+        });
+        assert_eq!(views, [page, 0x2_0000_0000 + 3 * BLOCK]);
+        // none known: the block's own address
+        assert_eq!(views_of_block(at, |_| Vec::new()), [page]);
     }
 }
