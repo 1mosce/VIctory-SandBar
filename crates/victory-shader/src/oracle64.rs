@@ -409,7 +409,9 @@ fn class(x: f32, m: u32) -> bool {
     m >> k & 1 != 0
 }
 
-/// A float compare by the opcode's condition token.
+/// A float compare by the opcode's condition token. (Written as the conditions read:
+/// with a NaN `lg` is false where `a != b` is true, and the negated forms are true.)
+#[allow(clippy::double_comparisons, clippy::neg_cmp_op_on_partial_ord)]
 fn fcmp(cond: &str, a: f32, b: f32) -> bool {
     match cond {
         "f" => false,

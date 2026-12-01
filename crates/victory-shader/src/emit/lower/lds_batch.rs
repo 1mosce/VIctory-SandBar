@@ -50,7 +50,7 @@ thread_local! {
 /// compute program with groups of `threads` whose first dimension is a multiple of 64.
 pub(super) fn one_half(p: &Program, st: &Structured, threads: [u32; 3]) -> HashMap<(usize, usize), u8> {
     let mut out = HashMap::new();
-    if !on() || !p.wave64 || threads[0] % 64 != 0 {
+    if !on() || !p.wave64 || !threads[0].is_multiple_of(64) {
         return out;
     }
     let Some(&(_, v0)) = p.inputs.iter().find(|(r, _)| *r == Reg::V(0)) else {

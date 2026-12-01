@@ -5428,8 +5428,10 @@ mod twin_family_tests {
     fn twin_plan_keeps_the_title_copy_where_d3d12_allows_it() {
         let Some(device) = device() else { return };
         let raw = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 1 << 16);
-        let mut part = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        part.Footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_TYPELESS, Width: 4, Height: 4, Depth: 1, RowPitch: 256 };
+        let part = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_TYPELESS, Width: 4, Height: 4, Depth: 1, RowPitch: 256 },
+            ..Default::default()
+        };
         for twin in [DXGI_FORMAT_BC3_UNORM, TWIN_FORMAT] {
             let from = footprint(&raw, part, DXGI_FORMAT_R32G32B32A32_TYPELESS);
             assert!(matches!(twin_plan(&device, twin, &from, None), TwinPlan::Direct), "raw footprint into {twin:?}");

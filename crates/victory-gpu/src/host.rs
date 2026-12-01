@@ -1498,7 +1498,7 @@ fn test_close_fail() -> bool {
     static EVERY: OnceLock<u32> = OnceLock::new();
     static CLOSES: AtomicU32 = AtomicU32::new(0);
     let every = *EVERY.get_or_init(|| std::env::var("VICTORY_TEST_CLOSE_FAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-    every != 0 && (CLOSES.fetch_add(1, Ordering::Relaxed) + 1) % every == 0
+    every != 0 && (CLOSES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(every)
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
