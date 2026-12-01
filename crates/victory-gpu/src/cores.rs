@@ -139,6 +139,53 @@ fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32
     (!others.is_empty()).then_some((primary_id, others))
 }
 
+/// The part under the larger cache and the rest, where all cores are of one
+/// class and that part has `least` logical processors or more and no fewer
+/// than the rest ([`split`] asks 16; a 7900X3D's halves have 12).
+fn split_from(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)], least: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+    if !fast_of(&classes).is_empty() {
+        return None;
+    }
+    let places: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.2)).collect();
+    let big = big_cache_of(&places, caches);
+    let rest: Vec<u32> = places.iter().map(|p| p.0).filter(|id| !big.contains(id)).collect();
+    (big.len() >= least && !rest.is_empty() && big.len() >= rest.len()).then_some((big, rest))
+}
+
+/// `VICTORY_THIN_CORES=other` (off by default): the threads that translate
+/// lists (`victory-list-*`) run on the half without the larger cache, on a
+/// processor with 3D V-Cache on one half (8 or more logical processors each),
+/// and the title's threads keep every core: the cache half is mostly the
+/// game's, and its threads do not find our translators on its cores. The
+/// whole process on one half (`VICTORY_CACHE_CORES=1`) left the title short
+/// of processors; this leaves it all of them.
+fn keep_translators_off_the_cache(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_THIN_CORES").is_ok_and(|v| v.trim() == "other")) {
+        return;
+    }
+    static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    let Some((_, rest)) = HALVES
+        .get_or_init(|| {
+            let h = split_from(&cpu_sets(), &last_level_caches(), 8);
+            match &h {
+                Some((big, rest)) => tracing::info!(cache = big.len(), other = rest.len(), "list translators on the half without the larger cache (VICTORY_THIN_CORES=other)"),
+                None => tracing::info!("VICTORY_THIN_CORES=other: no half with a larger cache found; translators left to the scheduler"),
+            }
+            h
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    // SAFETY: our own thread and a list of the system's own set ids.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "a translator could not be kept off the cache half");
+    }
+}
+
 /// This PC's [`split`].
 fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
@@ -477,6 +524,7 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
 pub(crate) fn keep_list_worker(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     select_fast_cores(what, 3);
+    keep_translators_off_the_cache(what);
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
     let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
     if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
