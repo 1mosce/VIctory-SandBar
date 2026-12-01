@@ -171,6 +171,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // submission, shader writes landed by a compare on the card
     // (arena/mirror.rs). Some faces still load gray with it.
     ("VICTORY_POOL_MIRROR", "1277"),
+    // Its textures detiled from the mirror, so they see what shaders wrote
+    // there; and nothing of it copied back to title memory: no scratch on the
+    // card (~435 MB freed), no compare pass, no landing. The title's CPU
+    // hardly reads what the card writes there (2026-12-01: 25.3 fps against
+    // 22.4-24.1 with the copy-back, the image as before, no flicker).
+    ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
+    ("VICTORY_POOL_BACK", "0"),
     // No guards outside the heaps of descriptors: the title's threads do not
     // wait on the write watch (watch.rs, `no_guards`).
     ("VICTORY_NO_GUARDS", "1"),
