@@ -461,10 +461,8 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Result<Placed, crat
 /// section, over `VICTORY_INPLACE_MB`) is a copy as before.
 pub(crate) fn place_view_big(start: u64, len: u64, window: bool) -> Option<Placed> {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let min = *MIN.get_or_init(|| {
-        std::env::var("VICTORY_INPLACE_VIEW_BIG").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
-    });
-    if min == 0 || len < min {
+    let min = *MIN.get_or_init(|| view_big_min(std::env::var("VICTORY_INPLACE_VIEW_BIG").ok().as_deref()));
+    if !view_big_enough(min, len) {
         return None;
     }
     match place_view_checked(start, len, window) {
@@ -474,6 +472,18 @@ pub(crate) fn place_view_big(start: u64, len: u64, window: bool) -> Option<Place
         }
         Err(_) => None,
     }
+}
+
+/// [`place_view_big`]'s reading of `VICTORY_INPLACE_VIEW_BIG` (MiB): its
+/// bytes, 0 (off) when unset or not a number.
+fn view_big_min(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+}
+
+/// Whether a copy of `len` bytes is placed in view memory by
+/// [`place_view_big`] at a threshold of `min` bytes (0: never).
+fn view_big_enough(min: u64, len: u64) -> bool {
+    min != 0 && len >= min
 }
 
 /// Which direct-placement paths a copy that was refused a device-local side may take, in order:
@@ -2650,5 +2660,23 @@ pub(crate) mod tests {
         assert_eq!(fallback_paths(0, 1, false), (false, false));
         assert_eq!(fallback_paths(0, 2, false), (true, false));
         assert_eq!(fallback_paths(3, 2, false), (true, true));
+    }
+
+    /// `VICTORY_INPLACE_VIEW_BIG=<MiB>`: copies of that size or more are
+    /// placed in view memory; unset, 0 or not a number, none are.
+    #[test]
+    fn only_copies_from_the_view_big_size_on_are_placed_in_view_memory() {
+        assert_eq!(view_big_min(None), 0);
+        assert_eq!(view_big_min(Some("16")), 16 << 20);
+        assert_eq!(view_big_min(Some(" 16 ")), 16 << 20);
+        for v in ["", "0", "-1", "big", "1.5"] {
+            assert_eq!(view_big_min(Some(v)), 0, "{v:?}");
+        }
+        let min = 16 << 20;
+        assert!(view_big_enough(min, min));
+        assert!(view_big_enough(min, 27 << 20));
+        assert!(!view_big_enough(min, min - 1));
+        assert!(!view_big_enough(0, 1 << 40), "off");
+        assert!(!view_big_enough(0, 0));
     }
 }

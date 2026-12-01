@@ -198,7 +198,12 @@ fn heaps() -> (u64, u64, usize) {
 /// Whether the line is made (`VICTORY_PROCESS_MEMORY=1`; off by default).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| on_by(std::env::var_os("VICTORY_PROCESS_MEMORY").as_deref()))
+}
+
+/// [`on`] for a value of `VICTORY_PROCESS_MEMORY`: on only for `1`.
+fn on_by(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| v == "1")
 }
 
 /// Starts the line on a thread of its own; called with the frame-rate
@@ -346,5 +351,15 @@ mod tests {
         assert!(c.image > 0);
         assert!(c.regions > 10);
         drop(big);
+    }
+
+    #[test]
+    fn the_line_is_off_unless_asked_for_with_1() {
+        use std::ffi::OsStr;
+        assert!(!on_by(None), "off by default");
+        assert!(on_by(Some(OsStr::new("1"))));
+        for v in ["0", "", "true", " 1", "01"] {
+            assert!(!on_by(Some(OsStr::new(v))), "{v:?}");
+        }
     }
 }
