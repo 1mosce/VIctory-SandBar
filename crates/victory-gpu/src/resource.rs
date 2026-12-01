@@ -5901,6 +5901,47 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
     .then_some((texture, host_sub))
 }
 
+/// Of title subresources `0..count`, those both ends of a copy hold: the
+/// pairs (`twin`'s host subresource, `source`'s), each end mapping a title
+/// subresource to the host one that holds it, or `None`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn held_pairs(count: u32, twin: impl Fn(u32) -> Option<u32>, source: impl Fn(u32) -> Option<u32>) -> Vec<(u32, u32)> {
+    (0..count).filter_map(|sub| Some((twin(sub)?, source(sub)?))).collect()
+}
+
+/// For a whole copy (`CopyResource`) from title texture `src`, whose host
+/// copy is `from`, into a view `twin` placed over the destination
+/// ([`placed_twins`]), whose host copy is `to`, when the two host copies
+/// are laid out otherwise (one begins at a later level: held levels): the
+/// pairs of host subresources (`to`'s, `from`'s) that hold the same title
+/// subresource at the same size ([`host_target`] at both ends, every
+/// level, array slice and plane). Empty: none, or a copy replaced since.
+#[cfg(windows)]
+pub(crate) fn whole_copy_pairs(
+    twin: This,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src: This,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Vec<(u32, u32)> {
+    use windows::core::Interface;
+    let levels = u32::from(resource(src).desc.mip_levels).max(1);
+    // SAFETY: a live texture.
+    let d = unsafe { from.GetDesc() };
+    // (Held levels keep every slice: the host's slices are the title's.)
+    let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let Some(planes) = crate::device::planes(d.Format.0 as u32) else {
+        return Vec::new();
+    };
+    let end = |this: This, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32| {
+        host_target(this, sub).filter(|(t, _)| t.as_raw() == texture.as_raw()).map(|(_, s)| s)
+    };
+    held_pairs(levels * slices * planes, |sub| end(twin, to, sub), |sub| end(src, from, sub))
+}
+
 /// Copies into views placed over a texture the host copied into
 /// ([`placed_twins`]) left out because the view's host copy does not hold
 /// the level (it begins at a later one) or is laid out otherwise: since
@@ -9272,6 +9313,27 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!same_extent((1024, 1024), 0, (128, 128), 0), "the refused copy");
         assert!(same_extent((1024, 512), 10, (128, 64), 7), "both 1x1");
         assert!(!same_extent((1024, 1024), 3, (256, 256), 0));
+    }
+
+    /// A whole copy between host copies laid out otherwise goes level by
+    /// level: a twin whose copy begins at level 3 of 11 (8 held) takes title
+    /// levels 3..=10 of each slice from a source holding all 11, at their
+    /// own indices at each end; levels it does not hold are left out.
+    #[test]
+    fn a_whole_copy_into_a_held_twin_takes_the_levels_both_hold() {
+        let twin = |sub| host_subresource(sub, 11, 3, 8);
+        let source = |sub| host_subresource(sub, 11, 0, 11);
+        let pairs = held_pairs(2 * 11, twin, source);
+        assert_eq!(pairs.len(), 2 * 8);
+        assert_eq!(pairs[0], (0, 3));
+        assert_eq!(pairs[7], (7, 10));
+        assert_eq!(pairs[8], (8, 14), "slice 1, level 3");
+        assert_eq!(pairs[15], (15, 21));
+        // The other way round: a held source gives only what it holds.
+        let pairs = held_pairs(11, source, twin);
+        assert_eq!(pairs, (3..11).map(|l| (l, l - 3)).collect::<Vec<_>>());
+        // Nothing held at one end: nothing copied.
+        assert!(held_pairs(11, twin, |_| None).is_empty());
     }
 
     #[cfg(windows)]

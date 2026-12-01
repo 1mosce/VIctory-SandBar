@@ -349,6 +349,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Whether any descriptor-heap UAV handle (`props.0 & 0x1000 != 0`) was created.
+    pub has_heap_uav: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -408,6 +410,7 @@ impl Shader {
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            has_heap_uav: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -786,6 +789,9 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        if !sampler && props.0 & 0x1000 != 0 {
+            self.has_heap_uav = true;
+        }
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(

@@ -292,6 +292,13 @@ unsafe impl Sync for Proxies {}
 static PROXIES: OnceLock<Proxies> = OnceLock::new();
 /// Our present goes through Streamline's swap chain.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether our swap chain is Streamline's proxy: its present is Streamline's
+/// to look at, whether or not frame generation runs (`crate::host`'s pace
+/// leaves such presents alone).
+pub(crate) fn swap_chain_proxied() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire)
+}
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -1015,6 +1022,26 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
         device?
     };
     device_shader_model(&device)
+}
+
+/// Whether the card the title's device is made on runs DXR 1.1 (`RayQuery`, as hardware ray
+/// tracing needs, `crate::hwrt::supported`), from a device made for the question as
+/// [`highest_shader_model`] does, and for the same reason in a process of its own
+/// (`victory hardware-rt`). `None`: no device.
+pub fn card_hardware_rt() -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    let (adapter, _) = game_adapter()?;
+    // SAFETY: a plain D3D12 call with an owned result.
+    let device = unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+        if device.is_none() {
+            let fallback = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&fallback, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
+        device?
+    };
+    Some(crate::hwrt::supported(&device))
 }
 
 /// The PC's RAM in bytes and its page files as Windows keeps them (`PagingFiles`

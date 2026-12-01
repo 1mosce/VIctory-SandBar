@@ -934,7 +934,10 @@ fn sweep() {
     if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
+            // As the idle lists: a warm few stay for the next submissions.
+            trim_preludes(16);
         }
+        optimize_heaps(now);
         trim_spare_uploads();
         trim_spare_chunks();
         crate::texback::sweep_read_backs();
@@ -950,7 +953,42 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     if !reclaimed_request {
+        textures_let_go();
+    }
+}
+
+/// The look for host copies of textures to let go
+/// ([`crate::resource::let_go_idle`]), on a thread of its own: on the
+/// submitting thread it took 18 ms a look on average and up to 1.5 s
+/// (a 16 GB PC, 25,000 copies), all of it frame time. It decides by idle
+/// time and by who holds a copy, not by which thread asks, and a flush
+/// asked for was already done at the next look. A look still going when
+/// the next is due is not doubled. `VICTORY_SWEEP_THREAD=0`: as before.
+fn textures_let_go() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_THREAD").is_none_or(|v| v != "0")) {
         crate::resource::let_go_idle();
+        return;
+    }
+    static WAKE: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (send, take) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("victory-texture-sweep".into())
+            .spawn(move || {
+                while take.recv().is_ok() {
+                    crate::resource::let_go_idle();
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    match wake {
+        // Full: a look is due already.
+        Some(send) => {
+            let _ = send.try_send(());
+        }
+        None => crate::resource::let_go_idle(),
     }
 }
 
@@ -1237,18 +1275,44 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
-/// Says [`removal_context`] in the log, once: called by whoever finds the
-/// host device removed.
+/// Says [`removal_context`] in the log, once, with the removal reason and
+/// the device-removed data the runtime kept ([`dred_kept`]: the faulting
+/// address in every build, breadcrumbs with hardware ray tracing): called by
+/// whoever finds the host device removed. Always: a crash path.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
-    }
+    let Some(host) = host() else { return };
+    // SAFETY: plain queries of a removed device.
+    let reason = match unsafe { host.device.GetDeviceRemovedReason() } {
+        Ok(()) => "none given (the device says it is not removed)".to_owned(),
+        Err(e) => format!("{e}"),
+    };
+    let (faults, crumbs) = dred_kept();
+    let data = host.removal_data(&[]);
+    tracing::error!(
+        "device removed: {reason}; device-removed data (faulting address kept {faults}, breadcrumbs kept {crumbs}){}",
+        if data.is_empty() { "; none: no page fault recorded" } else { &data }
+    );
+}
+
+/// What device-removed data the runtime is asked to keep, at the device's
+/// making: `(faulting address, breadcrumbs)`, only as asked for with
+/// `VICTORY_D3D12_DRED` (`faults`, `light` or on; diagnostics builds). Upstream
+/// keeps the faulting address in every build and breadcrumbs with hardware ray
+/// tracing; in SandBar new diagnostics stay off unless asked for, so a removed
+/// device's reason is always logged, its data only when kept.
+pub(crate) fn dred_kept() -> (bool, bool) {
+    static KEPT: OnceLock<(bool, bool)> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        if std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "0") {
+            return (false, false);
+        }
+        (dred_any(), dred_on() || dred_light())
+    })
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -1428,16 +1492,26 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// `VICTORY_TEST_CLOSE_FAIL=n` (tests of the recovery): every n-th host list
+/// that closed is treated as one that did not.
+fn test_close_fail() -> bool {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    static CLOSES: AtomicU32 = AtomicU32::new(0);
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_TEST_CLOSE_FAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    every != 0 && (CLOSES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(every)
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    let mut removed = false;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+            removed = true;
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1447,7 +1521,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    // What failed first, then what was going on and the device-removed data.
     tracing::error!("{text}");
+    if removed {
+        log_removal_context();
+    }
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
@@ -1672,19 +1750,23 @@ fn create() -> anyhow::Result<Host> {
         }
         // Diagnostics: device-removed data (the command that faulted, the
         // faulting address), read when the device is removed.
-        if dred_any() {
+        let (faults, crumbs) = dred_kept();
+        if faults || crumbs {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                if dred_on() || dred_light() {
+                if crumbs {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
-                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                if faults {
+                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 tracing::info!(
-                    breadcrumbs = dred_on() || dred_light(),
+                    faults,
+                    breadcrumbs = crumbs,
                     markers = dred_on(),
-                    "crash tracing on (device-removed data)"
+                    "crash tracing on (device-removed data; VICTORY_D3D12_DRED=0: off)"
                 );
             } else {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
@@ -2420,8 +2502,42 @@ impl Drop for HostList {
     }
 }
 
-/// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+/// The most preludes [`PRELUDES`] keeps: `VICTORY_PRELUDES_KEPT`, else 256,
+/// or 32 on a PC of less than 24 GiB of RAM (each pair costs the driver
+/// about 2.9 MB of the PC's memory, and more once its allocator grew).
+fn preludes_kept() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let found = std::env::var("VICTORY_PRELUDES_KEPT").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        crate::residency::scaled_default(found, 32, 256).min(4096) as usize
+    })
+}
+
+/// Under the PC's memory pressure: the preludes [`PRELUDES`] keeps, down to
+/// `keep`, the oldest allocators first. They were trimmed only by their cap,
+/// so a spike of lists left hundreds of allocators of the driver's memory
+/// for good. Returns how many went.
+pub(crate) fn trim_preludes(keep: usize) -> usize {
+    let gone: Vec<(Prelude, u64)> = {
+        let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() <= keep {
+            return 0;
+        }
+        // Newest allocators first: those past `keep` are the oldest.
+        kept.sort_by_key(|&(_, made)| std::cmp::Reverse(made));
+        kept.drain(keep..).collect()
+    };
+    let n = gone.len();
+    PRELUDES_ALIVE.fetch_sub(n as u64, Ordering::Relaxed);
+    // Released outside the lock.
+    drop(gone);
+    n
+}
+
+/// The preludes [`PRELUDES`] keeps now, for the memory line.
+pub(crate) fn preludes_idle() -> usize {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3828,6 +3944,41 @@ pub(crate) fn drop_spare_chunks() {
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`spare_trim_to`]'s line, over both pools).
 /// Returns the bytes freed; zero if the pools were already empty.
+/// Under the PC's memory pressure, at most every ten seconds: the process's
+/// heaps give back the free memory they keep (`HeapOptimizeResources`, all
+/// heaps). The layer's heap held 3.3 GB in 3.6 million blocks on a 16 GB PC,
+/// with 600 MB more committed and free, while the PC had 50 MB of RAM free.
+/// `VICTORY_HEAP_OPTIMIZE=0`: not.
+fn optimize_heaps(now: u64) {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_OPTIMIZE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000 {
+        return;
+    }
+    LAST.store(now.max(1), Ordering::Relaxed);
+    #[repr(C)]
+    struct Info {
+        version: u32,
+        flags: u32,
+    }
+    let info = Info { version: 1, flags: 0 };
+    // SAFETY: a null heap handle asks for every heap of the process; the
+    // structure is the documented version-1 HEAP_OPTIMIZE_RESOURCES_INFORMATION.
+    unsafe {
+        windows_sys::Win32::System::Memory::HeapSetInformation(
+            std::ptr::null_mut(),
+            windows_sys::Win32::System::Memory::HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<Info>(),
+        );
+    }
+}
+
 pub fn trim_spare_chunks() -> u64 {
     uav_pool::trim_uav_spare_pressure();
     let mut left = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
@@ -3912,6 +4063,9 @@ fn make_or_free_and_retry<T>(
 
 /// Upload buffers made on the second try ([`make_or_free_and_retry`]).
 static UPLOAD_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// State preludes recorded a second time after `E_OUTOFMEMORY`.
+static PRELUDE_RETRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct CardShared {
     root: ID3D12RootSignature,
@@ -4704,30 +4858,89 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
-        self.uploads.clear();
+        // Trimmed, not just cleared: 1,100 lists each kept their largest
+        // recording's tables, an estimated 300-500 MB of heap on 16 GB.
+        self.copies.trim();
+        self.uploads.trim();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
-        self.kept.clear();
-        self.bound.clear();
-        self.refreshed.clear();
-        self.gpu_written.clear();
-        self.filled.clear();
-        self.constants.clear();
+        self.kept.trim();
+        self.bound.trim();
+        self.refreshed.trim();
+        self.gpu_written.trim();
+        self.filled.trim();
+        self.constants.trim();
         self.batch_writes = None;
         self.pool_writes.clear();
-        self.textures.clear();
-        self.writes.clear();
-        self.backs.clear();
+        self.textures.trim();
+        self.writes.trim();
+        self.backs.trim();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
+        // The list's submissions finished: its frame generation snapshots
+        // go back to their pool (`crate::streamline::fg_snapshot` reuses
+        // only those nothing else holds). Kept here for good, all eight
+        // were in use after the first upscalings and every later one was
+        // refused ("all input snapshots are in flight"): with aliased
+        // depth or motion vectors (`VICTORY_ALIAS_TARGETS=2`, the play
+        // default since v2026.12.01.01) no upscaling was noted, and DLSS
+        // Frame Generation never came on.
+        self.fg_snapshots.clear();
         self.detiles.clear();
-        self.placed_written.clear();
+        self.placed_written.trim();
         self.placed_cbv = None;
         self.held.clear();
+    }
+}
+
+/// Clearing a table for reuse, but giving back its room when that is more
+/// than four times what it held (and over [`TRIM_FLOOR`] entries): a busy
+/// recording's room stays, a one-off peak's goes.
+pub(crate) trait Trim {
+    fn trim(&mut self);
+}
+
+const TRIM_FLOOR: usize = 64;
+
+/// Pipeline names a host list keeps for reports ([`HostList::used_pipeline`]).
+const PIPELINE_NAMES_KEPT: usize = 24;
+
+/// The room to shrink to, if `room` is too much for `len` entries.
+fn trimmed_room(len: usize, room: usize) -> Option<usize> {
+    let keep = len.max(TRIM_FLOOR);
+    (room > 4 * keep).then_some(2 * keep)
+}
+
+impl<T> Trim for Vec<T> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash, S: std::hash::BuildHasher> Trim for std::collections::HashSet<T, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher> Trim for std::collections::HashMap<K, V, S> {
+    fn trim(&mut self) {
+        let room = trimmed_room(self.len(), self.capacity());
+        self.clear();
+        if let Some(room) = room {
+            self.shrink_to(room);
+        }
     }
 }
 
@@ -7454,9 +7667,18 @@ mod membench;
 pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
+mod pace;
 mod panel;
+mod overlay;
+mod specs;
 pub(crate) mod place;
 mod pacing;
+mod smooth;
+// Its judging is tested in every build; the present path that drives it is
+// in diagnostics builds only, so without them the driving half is unused.
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod flicker;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -9379,6 +9601,22 @@ impl Host {
         let trace = relay_timing();
         let mut fetch_fence_time = Duration::ZERO;
         let item_count = items.len();
+        // The frame chain (`crate::chain`): the frame each thing belongs to,
+        // that of the flight before it.
+        let chain_frames: Vec<u64> = if crate::chain::on() {
+            let mut running = crate::chain::landed_frame();
+            items
+                .iter()
+                .map(|l| {
+                    if let Late::Run(flight) = l {
+                        running = crate::chain::card_done(flight.fence);
+                    }
+                    running
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let mut flights: Vec<&mut Flight> = items
@@ -9457,7 +9695,10 @@ impl Host {
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
         let copy_back_time = trace.then(|| telling.duration_since(landing));
-        for item in items {
+        for (i, item) in items.into_iter().enumerate() {
+            if matches!(item, Late::Write(..) | Late::Signal(..)) {
+                crate::chain::told(chain_frames.get(i).copied().unwrap_or(0), landing.elapsed().as_micros() as u64);
+            }
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -9822,6 +10063,7 @@ impl Host {
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += order.len();
             *target = *submitted;
+            crate::chain::flight(*target);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -9881,6 +10123,7 @@ impl Host {
             let Line { line: items, lists: flying, target, .. } = &mut *line;
             *flying += 1;
             *target = *submitted;
+            crate::chain::flight(*target);
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
@@ -11376,11 +11619,52 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = unsafe { self.list.Close() };
+        let closed = match closed {
+            Ok(()) if test_close_fail() => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG)),
+            other => other,
+        };
+        if let Err(e) = closed
+            && !self.close_empty_after_failure(&e)
+        {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+    }
+
+    /// A list D3D12 refused to close (one invalid command in it: 0x80070057,
+    /// issues 4032 4035 4047 4081 3822 3987) ended the run. It was never
+    /// submitted, so it is reset with its own allocator and closed empty: its
+    /// work is left out of this one submission and the game goes on.
+    /// `VICTORY_CLOSE_RECOVER=0` ends the run as before; so does a run that
+    /// has had 1000 such lists, or a list that does not close empty either.
+    fn close_empty_after_failure(&self, e: &windows::core::Error) -> bool {
+        static RECOVERED: AtomicU32 = AtomicU32::new(0);
+        if std::env::var_os("VICTORY_CLOSE_RECOVER").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let n = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 1000 {
+            return false;
+        }
+        let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the list was never submitted since it was last reset, and
+        // its allocator is the one it was recorded with.
+        let empty = unsafe { self.list.Reset(&allocator.0, None).and_then(|()| self.list.Close()) };
+        drop(allocator);
+        if let Err(again) = empty {
+            tracing::error!(error = %again, "a host command list that did not close could not be closed empty either");
+            return false;
+        }
+        if n <= 20 || n.is_power_of_two() {
+            tracing::error!(
+                error = %e,
+                lists_so_far = n,
+                "a host command list did not close: a command recorded into it was invalid; its work is left out of this submission and the game goes on (VICTORY_CLOSE_RECOVER=0 ends the run instead)"
+            );
+        }
+        true
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -11482,7 +11766,7 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        if kept.len() < preludes_kept() {
             kept.push(prelude);
         } else {
             drop(kept);
@@ -11537,8 +11821,8 @@ impl HostList {
         if crate::query::enabled() {
             *self.queries.lock().unwrap_or_else(|e| e.into_inner()) = crate::query::Recording::default();
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).trim();
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).trim();
         self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
@@ -12212,10 +12496,10 @@ impl HostList {
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
         let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
-        let (allocator, list) = (&*allocator, &*list);
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live. A fresh allocator is new and empty.
-        let recorded = unsafe {
+        // SAFETY (the closure's): the prelude is not executing (every
+        // submission is waited for); the textures are live. A fresh
+        // allocator is new and empty.
+        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 // First, while every buffer is as the call found it (common).
@@ -12246,6 +12530,40 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record(allocator, list, fresh);
+        // Out of video memory (the PC's memory shared with the card at the
+        // system's budget, as on an 8 GB card with 16 GB of RAM): the spares
+        // no list holds are freed and the prelude is recorded once more, on
+        // a new allocator, before the run is given up.
+        if let Err(e) = &recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            let freed = free_all_spares();
+            for (upload, _) in &plan.uploads {
+                upload.staging().unrecord_detile(plan.submission);
+            }
+            for staging in &plan.detiles {
+                staging.unrecord_detile(plan.submission);
+            }
+            // SAFETY: plain object creation.
+            let again: windows::core::Result<ID3D12CommandAllocator> = host()
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+                .and_then(|h| unsafe { h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) });
+            if let Ok(again) = again {
+                retire(std::mem::replace(allocator, again));
+                *made = now_ms();
+                recorded = record(allocator, list, true);
+                let times = PRELUDE_RETRIED.fetch_add(1, Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::warn!(
+                        freed_mb = freed >> 20,
+                        times,
+                        ok = recorded.is_ok(),
+                        "a host state prelude refused for want of memory (0x8007000E) was recorded again on a new allocator once the spares were freed"
+                    );
+                }
+            }
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -12337,7 +12655,11 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &str) {
         {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if !pipelines.contains(name) {
+            // The names only feed slow-submission warnings (which print a
+            // few) and the card meter's list names: past a few dozen per
+            // list they were 100k+ small heap blocks for nothing.
+            let room = if crate::cardmeter::pipelines() { usize::MAX } else { PIPELINE_NAMES_KEPT };
+            if pipelines.len() < room && !pipelines.contains(name) {
                 pipelines.insert(name.to_owned());
             }
         }
@@ -12833,6 +13155,16 @@ impl HostList {
         }
     }
 
+    /// A device-local buffer of at least `size` bytes in the common state, for
+    /// copies this list records through it; it goes back to the pool once the
+    /// list has run (`uav_pool`), so the recording must leave it common.
+    pub(crate) fn copy_scratch(&self, size: u64) -> Option<ID3D12Resource> {
+        let bucket = uav_pool::uav_bucket_size(size);
+        let buffer = uav_pool::take_uav(host()?, bucket)?;
+        self.deferred().retired_uavs.push((buffer.clone(), bucket));
+        Some(buffer)
+    }
+
     /// A device-local unordered-access buffer of at least `size` bytes for
     /// clamped indirect arguments, reused across executions and resets of the
     /// list. Smaller buffers replaced mid-list stay alive until
@@ -13121,6 +13453,12 @@ impl HostList {
         deferred.plane_uploads.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
+    }
+
+    /// `work` runs as the list is submitted, at this place among its submission-time steps (in
+    /// the order of the lists, on the submitting thread).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -16141,6 +16479,83 @@ struct Presenter {
     present_refused: bool,
     /// The swap chain's own queue (`VICTORY_PRESENT_QUEUE=1`), if it was made on one.
     own: Option<present_aside::Own>,
+    /// When each present was issued and shown ([`smooth`]).
+    smooth: Option<smooth::Smoothness>,
+    /// What each present shows, shrunk and judged ([`flicker`]).
+    #[cfg(feature = "diagnostics")]
+    flicker: Option<flicker::Detector>,
+    /// Presents shown at an even pace ([`pace`]).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Shows the back buffer, which holds title frame `frame` (its copy was
+    /// sent in the frame's place among the submissions), and counts the
+    /// frame. `presenting`: what frame generation began for it
+    /// (`crate::streamline::present_begins`); none for a present that was
+    /// held back ([`pace`]). `own`: the main queue and the stand-in the
+    /// frame was drawn into, for a swap chain on a queue of its own.
+    fn show(
+        &mut self,
+        frame: u64,
+        presenting: Option<crate::streamline::Presenting>,
+        own: Option<(&ID3D12CommandQueue, &ID3D12Resource)>,
+    ) {
+        let mut showing = crate::timeline::span("the host's Present call");
+        let called = crate::streamline::present_called(&presenting);
+        let issued = Instant::now();
+        let shown = match (self.own.as_mut(), own) {
+            (Some(theirs), Some((queue, back))) => {
+                theirs.hand(queue, &self.swap_chain, back, self.presents_tearing, frame);
+                windows::core::HRESULT(0)
+            }
+            _ if present_aside::on() => {
+                present_aside::hand(self.swap_chain.clone(), self.presents_tearing, frame);
+                windows::core::HRESULT(0)
+            }
+            // SAFETY: our own live swap chain, under the presenter's lock.
+            _ => unsafe { self.swap_chain.Present(0, if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) },
+        };
+        let mut retry = None;
+        if shown.is_err() && self.presents_tearing {
+            // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
+            // were not shown. The rest of the run presents at the next refresh.
+            tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+            self.presents_tearing = false;
+            // SAFETY: as above.
+            retry = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0);
+        } else if shown.is_err() && !self.present_refused {
+            self.present_refused = true;
+            tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+        }
+        crate::streamline::present_returned(called);
+        crate::streamline::present_ends(presenting);
+        crate::streamline::fsr::presented(&self.swap_chain, frame);
+        if let Some(smooth) = self.smooth.as_mut() {
+            // SAFETY: plain queries of our own live swap chain, under the presenter's lock.
+            let (count, display) = unsafe {
+                let count = self.swap_chain.GetLastPresentCount().ok();
+                let mut stats = DXGI_FRAME_STATISTICS::default();
+                let display = self.swap_chain.GetFrameStatistics(&mut stats).ok().map(|()| smooth::Shown {
+                    present: stats.PresentCount,
+                    present_refresh: stats.PresentRefreshCount,
+                    sync_refresh: stats.SyncRefreshCount,
+                    sync_qpc: stats.SyncQPCTime,
+                });
+                (count, display)
+            };
+            if let Some(line) = smooth.present(issued, frame, count, display, self.presents_tearing) {
+                tracing::info!("{line}");
+            }
+        }
+        self.pace.shown(Instant::now());
+        showing.next("the frame meter");
+        self.panel.frame(self.meter.line_due());
+        self.advisor.frame();
+        self.menu.frame();
+        self.meter.frame(self.hwnd, shown.0, retry);
+        showing.end();
+    }
 }
 
 /// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
@@ -16494,6 +16909,7 @@ impl Meter {
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
+            crate::texture::fill_ahead_line(frames);
             let [cpu_us, cpu_bytes, cpu_textures] =
                 [0, 1, 2].map(|i| crate::texture::DETILED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let [card_textures, card_dispatches, card_bytes, card_us, card_made, card_refused] =
@@ -17092,6 +17508,11 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The present held back for an even pace ([`pace`]) is shown first:
+        // this frame's copy goes into the back buffer after it.
+        if let Some(held) = p.pace.take(true) {
+            p.show(held, None, None);
+        }
         // The present handed to its own thread has returned before the swap chain is touched again.
         if present_aside::on() && present_aside::wait() {
             p.presents_tearing = false;
@@ -17385,6 +17806,10 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
+            // What the screen will show of the title's, before our own
+            // panel, notice, advisor and menu go over it (`VICTORY_FLICKER_DETECT=1`).
+            #[cfg(feature = "diagnostics")]
+            let flicker_slot = p.flicker.as_mut().and_then(|d| d.record(self, list, &back, format, (width, height), frame));
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
@@ -17444,6 +17869,10 @@ impl Host {
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
             }
+            #[cfg(feature = "diagnostics")]
+            if let (Some(detector), Some(slot)) = (p.flicker.as_mut(), flicker_slot) {
+                detector.sent(slot, flown);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             // The list was run and waited for (`read_now`): the rows are there.
@@ -17460,7 +17889,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
+            let showing = crate::timeline::span("the host's Present");
             // Diagnostics: where this thread is inside the Present (frame
             // generation's pacing, the swap chain) is sampled too.
             #[cfg(all(windows, feature = "diagnostics"))]
@@ -17475,35 +17904,23 @@ impl Host {
                 },
                 video,
             );
-            let called = crate::streamline::present_called(&presenting);
-            let shown = if let Some(own) = p.own.as_mut() {
-                own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
-                windows::core::HRESULT(0)
-            } else if present_aside::on() {
-                present_aside::hand(p.swap_chain.clone(), p.presents_tearing, frame);
-                windows::core::HRESULT(0)
-            } else {
-                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
-            };
-            let mut retry = None;
-            if shown.is_err() && p.presents_tearing {
-                // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
-                // were not shown. The rest of the run presents at the next refresh.
-                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
-                p.presents_tearing = false;
-                retry = Some(p.swap_chain.Present(0, DXGI_PRESENT(0)).0);
-            } else if shown.is_err() && !p.present_refused {
-                p.present_refused = true;
-                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            // Ready early, and nothing reads the frame's textures at the
+            // call (no frame generation, no swap chain of Streamline's or
+            // FidelityFX's, no presenting thread of `present_aside`): held
+            // back for an even pace ([`pace`]).
+            let now = Instant::now();
+            let due = p.pace.ready(now).filter(|_| {
+                pace::on()
+                    && presenting.is_none()
+                    && p.own.is_none()
+                    && !present_aside::on()
+                    && !crate::streamline::swap_chain_proxied()
+                    && !crate::streamline::fsr::live_swap_chain()
+            });
+            match due {
+                Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
+                _ => p.show(frame, presenting, Some((&self.queue, &back))),
             }
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
-            crate::streamline::fsr::presented(&p.swap_chain, frame);
-            showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
-            p.advisor.frame();
-            p.menu.frame();
-            p.meter.frame(p.hwnd, shown.0, retry);
             showing.end();
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));
@@ -17513,6 +17930,22 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// The present held back for an even pace ([`pace`]) is shown if its
+    /// time has come; when it is due, if that is later. For the thread
+    /// that shows them.
+    fn show_held(&self) -> Option<Instant> {
+        let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presentation.presenter.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if Instant::now() < due {
+            return Some(due);
+        }
+        if let Some(frame) = p.pace.take(false) {
+            p.show(frame, None, None);
+        }
+        None
     }
 
     /// Lets the swap chain and what presents with it go, once everything
@@ -17613,7 +18046,7 @@ impl Host {
                     Count: 1,
                     Quality: 0,
                 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | flicker_usage(),
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
@@ -17682,9 +18115,29 @@ impl Host {
                 presents_tearing: tearing,
                 present_refused: false,
                 own,
+                smooth: smooth::on().then(|| {
+                    let mut hz = 0i64;
+                    // (A plain query into a local, in the block's `unsafe`.)
+                    windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz);
+                    smooth::Smoothness::new(hz)
+                }),
+                #[cfg(feature = "diagnostics")]
+                flicker: flicker::Detector::asked(),
+                pace: pace::Pace::default(),
             })
         }
     }
+}
+
+/// With `VICTORY_FLICKER_DETECT=1` ([`flicker`]) a shader reads each back
+/// buffer, so the swap chain is asked for buffers shaders may read; without
+/// it, nothing about the swap chain changes.
+fn flicker_usage() -> DXGI_USAGE {
+    #[cfg(feature = "diagnostics")]
+    if crate::asked_for!("VICTORY_FLICKER_DETECT") {
+        return DXGI_USAGE_SHADER_INPUT;
+    }
+    DXGI_USAGE(0)
 }
 
 /// The system's own Alt+Enter (a switch to exclusive full screen) is not

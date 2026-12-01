@@ -42,6 +42,11 @@ pub const KINDS: [&str; 26] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+    /// The `dx.op` functions called and how often, by name without the
+    /// prefix (`waveReadLaneAt.i32`): [`KINDS`] has one count for all wave
+    /// and quad operations, and which of them a program is made of is what
+    /// says how it was reshaped for the host's waves.
+    pub calls: Vec<(String, u32)>,
 }
 
 thread_local! {
@@ -194,6 +199,7 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        let mut calls: std::collections::BTreeMap<&str, u32> = Default::default();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -221,6 +227,10 @@ impl Module {
                     Op::Call(f, _) => call_kind[*f as usize],
                 };
                 c.counts[at] += 1;
+                if let Op::Call(f, _) = &self.insts[i as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    *calls.entry(name.strip_prefix("dx.op.").unwrap_or(name)).or_default() += 1;
+                }
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
@@ -230,6 +240,7 @@ impl Module {
                 let _ = V::Inst(i);
             }
         }
+        c.calls = calls.into_iter().map(|(name, n)| (name.to_owned(), n)).collect();
         c
     }
 

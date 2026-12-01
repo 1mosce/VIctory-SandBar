@@ -155,6 +155,18 @@ impl<W> State<W> {
     }
 }
 
+/// A stand of [`Lane::serve`] from a [`crate::chain::stamp`] (0: not
+/// timed), with the line empty or not: told to the frame chain when it ends.
+struct Idle(u64, bool);
+
+impl Drop for Idle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            crate::chain::submit_idle(self.1, crate::chain::stamp().saturating_sub(self.0));
+        }
+    }
+}
+
 /// See the module's text.
 pub(super) struct Lane<W: Work> {
     state: Mutex<State<W>>,
@@ -296,7 +308,10 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     gaps::change(Change::Park(if state.items.is_empty() { Reason::NoEntries } else { blocked }));
-                    if state.items.is_empty() {
+                    let empty = state.items.is_empty();
+                    let idle = crate::chain::stamp();
+                    let _idle = Idle(idle, empty);
+                    if empty {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
@@ -704,6 +719,11 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        let stamp = crate::chain::stamp();
+        let shown = match &self {
+            Job::Present(_, _, shown) => Some(shown.frame),
+            _ => None,
+        };
         let operation = match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -776,6 +796,9 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
+        if stamp != 0 {
+            crate::chain::job(stamp, shown);
+        }
         let elapsed_us = began.elapsed().as_micros() as u64;
         STATS[BUSY].fetch_add(elapsed_us, Relaxed);
         if elapsed_us >= 10_000 && crate::host::submission_timing() {
@@ -930,6 +953,7 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    crate::chain::title_submit(super::presented());
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
@@ -1023,11 +1047,14 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    let frame = shown.frame;
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited = began.elapsed().as_micros() as u64;
+    STATS[AT_PRESENT].fetch_add(waited, Relaxed);
+    crate::chain::present_gate(frame, waited);
 }
 
 /// For the frame-rate line.

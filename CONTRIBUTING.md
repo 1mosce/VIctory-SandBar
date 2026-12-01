@@ -12,7 +12,13 @@ go up.
 
 - **Anything from the game:** no files, code, shader dumps or disassembly
   ([docs/asset-policy.md](docs/asset-policy.md)). Screenshots must not be
-  committed, but you can attach them to an issue.
+  committed.
+- **Gameplay or cutscene videos:** don't attach them to issues, pull requests
+  or discussions.
+- **Screenshots:** describe the problem in words and attach the log first. Add
+  a screenshot only when the fault is visual and hard to describe (corruption,
+  wrong colours, missing surfaces), cropped to the fault, with the time it
+  happened so it can be matched to the log.
 - **Where to get the game:** don't ask for or share links or sources.
 - **Private information:** check logs for your Windows user name and PC name.
 

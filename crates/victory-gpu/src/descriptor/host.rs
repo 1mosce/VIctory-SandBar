@@ -167,6 +167,10 @@ pub(crate) struct HostHeap {
     id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+    /// Texture slots written after this frame's texture pass, for a pass of
+    /// their own before the next draw that picks from the heap
+    /// (`VICTORY_KEEP_SHOWN=3`: [`HostHeap::hurry_pass`]).
+    hurry: Hurry,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -3424,6 +3428,7 @@ impl HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            hurry: Hurry::default(),
             heap,
             cpu,
             gpu,
@@ -6052,6 +6057,8 @@ impl HostHeap {
                 super::wait_for(texture, handle);
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // What the slot showed, if a texture ([`meanwhile`]).
+            let mut kin_shown = None;
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -6076,7 +6083,14 @@ impl HostHeap {
                 if is_texture_view(&old) {
                     let kept = kept_meanwhile(&old, &view);
                     rewritten(kin, kept);
+                    kin_shown = Some(kin);
+                    if hurry_on() {
+                        rewritten3(kin, &view, waiting.is_some());
+                    }
                     if kept {
+                        if !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+                            self.hurry(false);
+                        }
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some((view, already_tabled));
@@ -6124,6 +6138,11 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
+            }
+            // Shown the neutral texture (or null) until the pass makes it:
+            // hurried with `VICTORY_KEEP_SHOWN=3`.
+            if later && !self.sampler && meanwhile(keep_shown(), kin_shown, is_texture_view(&view)).hurry {
+                self.hurry(kin_shown.is_none());
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
@@ -7589,7 +7608,9 @@ fn kin(old: &View, new: &View) -> Kin {
 /// texture; 1: one of the same kind in another place or size; 2: any of the
 /// same dimension; `checked` (the default): as 1, except that a texture of
 /// the same description placed elsewhere ([`Kin::Moved`]) is kept only when
-/// both memories begin and end with the same 4 KiB.
+/// both memories begin and end with the same 4 KiB; 3: kept as at 2
+/// meanwhile, and the slot's upload is hurried so that it lands before the
+/// next draw that picks from the heap ([`meanwhile`], [`HostHeap::hurry_pass`]).
 fn keep_shown() -> u8 {
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
@@ -7680,7 +7701,28 @@ fn rewritten(kin: Kin, kept: bool) {
     REWRITTEN[class].fetch_add(1, Relaxed);
     REWRITTEN[4].fetch_add(u64::from(kept), Relaxed);
     let n: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
-    if n.is_multiple_of(5000) {
+    if n.is_multiple_of(5000) && hurry_on() {
+        let h: Vec<u64> = HURRY.iter().map(|n| n.load(Relaxed)).collect();
+        tracing::info!(
+            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN); VICTORY_KEEP_SHOWN=3: of another dimension {} buffer views, {} textures; {} whose new texture had a host copy already, {} without, {} not known; texture slots hurried {} (of them {} that showed no texture), hurry passes {} taking {} slots, {} frames that reached their count (VICTORY_HURRY_PASSES), {} asks while a pass ran",
+            REWRITTEN[0].load(Relaxed),
+            REWRITTEN[1].load(Relaxed),
+            REWRITTEN[2].load(Relaxed),
+            REWRITTEN[3].load(Relaxed),
+            REWRITTEN[4].load(Relaxed),
+            h[HURRY_NONE_BUFFER],
+            h[HURRY_NONE_TEXTURE],
+            h[HURRY_HAD_COPY],
+            h[HURRY_NO_COPY],
+            h[HURRY_COPY_UNKNOWN],
+            h[HURRY_MARKED],
+            h[HURRY_MARKED_FRESH],
+            h[HURRY_PASSES],
+            h[HURRY_TAKEN],
+            h[HURRY_CAPPED],
+            h[HURRY_BUSY],
+        );
+    } else if n.is_multiple_of(5000) {
         tracing::info!(
             "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN); moved ones checked: {} with the same bytes kept, {} with other bytes shown neutral (VICTORY_KEEP_SHOWN=checked)",
             REWRITTEN[0].load(Relaxed),
@@ -7691,6 +7733,176 @@ fn rewritten(kin: Kin, kept: bool) {
             CHECKED[0].load(Relaxed),
             CHECKED[1].load(Relaxed)
         );
+    }
+}
+
+/// `VICTORY_KEEP_SHOWN=3` ([`keep_shown`]).
+fn hurry_on() -> bool {
+    keep_shown() == 3
+}
+
+/// What a texture slot written with a view of another texture does until
+/// that one is made and uploaded: goes on showing what it showed (`kept`),
+/// and whether its upload is hurried (`hurry`, [`HostHeap::hurry_pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Meanwhile {
+    kept: bool,
+    hurry: bool,
+}
+
+/// [`Meanwhile`] under `VICTORY_KEEP_SHOWN=keep` of a slot whose texture
+/// view (`kin`; `None`: it showed no texture) is replaced by a view of
+/// another, a texture if `new_texture`. Below 3 as before ([`Kin::kept`]),
+/// never hurried. At 3: kept as at 2 (white faces and bushes were what the
+/// neutral texture showed), and every new texture hurried but another view
+/// of the very texture shown ([`Kin::Same`], shown at once from the copy it
+/// has). A buffer view is never hurried: the buffer pass makes it.
+fn meanwhile(keep: u8, kin: Option<Kin>, new_texture: bool) -> Meanwhile {
+    Meanwhile {
+        kept: kin.is_some_and(|kin| kin.kept(keep)),
+        hurry: keep == 3 && new_texture && kin != Some(Kin::Same),
+    }
+}
+
+/// Whether a hurry pass runs now ([`HostHeap::hurry_pass`]): slots are
+/// `pending`, the frame's own pass ran (`main_ran`; if not, it takes them
+/// first), and fewer than `most` hurry passes ran this frame.
+fn hurry_due(pending: u64, main_ran: bool, passes: u32, most: u32) -> bool {
+    pending > 0 && main_ran && passes < most
+}
+
+/// Hurry passes a frame at most, per heap (`VICTORY_HURRY_PASSES`, 4): each
+/// one walks the queue as the frame's pass does.
+fn hurry_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_HURRY_PASSES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4))
+}
+
+/// A heap's hurried texture slots ([`HostHeap::hurry_pass`]).
+#[derive(Default)]
+struct Hurry {
+    /// Slots hurried since the last pass took them.
+    pending: AtomicU64,
+    /// The frame `passes` counts in.
+    frame: AtomicU64,
+    passes: std::sync::atomic::AtomicU32,
+    /// Held while a texture pass of the heap runs (with `hurry_on` only).
+    pass: Mutex<()>,
+}
+
+/// `VICTORY_KEEP_SHOWN=3`, since the start, by the indices below.
+static HURRY: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Of the rewritten slots of another dimension: the new view a buffer's.
+const HURRY_NONE_BUFFER: usize = 0;
+/// ... a texture's (of another dimension).
+const HURRY_NONE_TEXTURE: usize = 1;
+/// Of the rewritten slots whose new view is a texture's: it had a host copy
+/// when the slot was written (made, not necessarily from these bytes).
+const HURRY_HAD_COPY: usize = 2;
+/// ... it had none.
+const HURRY_NO_COPY: usize = 3;
+/// ... not known (a placed texture, outside diagnostics builds).
+const HURRY_COPY_UNKNOWN: usize = 10;
+/// Slots hurried.
+const HURRY_MARKED: usize = 4;
+/// ... of them that showed no texture before.
+const HURRY_MARKED_FRESH: usize = 5;
+/// Hurry passes run, and the hurried slots they were run for.
+const HURRY_PASSES: usize = 6;
+const HURRY_TAKEN: usize = 7;
+/// Asks for a hurry pass turned down: the frame's count reached (counted
+/// once a frame), another texture pass of the heap running.
+const HURRY_CAPPED: usize = 8;
+const HURRY_BUSY: usize = 9;
+
+/// `VICTORY_KEEP_SHOWN=3`: what a slot that showed a texture was rewritten
+/// with, beyond its [`Kin`] ([`rewritten`] counts those). `waiting`: a
+/// texture object without a host copy.
+fn rewritten3(kin: Kin, new: &View, waiting: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if kin == Kin::None {
+        let texture = is_texture_view(new);
+        HURRY[if texture { HURRY_NONE_TEXTURE } else { HURRY_NONE_BUFFER }].fetch_add(1, Relaxed);
+        if !texture {
+            return;
+        }
+    }
+    // (A placed texture's resource is looked up without making it in
+    // diagnostics builds only: `crate::resource::texture_at_made`.)
+    let had = match new {
+        _ if waiting => Some(false),
+        #[cfg(feature = "diagnostics")]
+        View::Placed(false, resource, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            Some(
+                crate::resource::texture_at_made(address, resource)
+                    .is_some_and(|this| crate::resource::made_copy(this).is_some()),
+            )
+        }
+        View::Shader(r, _) => Some(crate::resource::made_copy(*r as crate::object::This).is_some()),
+        _ => None,
+    };
+    HURRY[match had {
+        Some(true) => HURRY_HAD_COPY,
+        Some(false) => HURRY_NO_COPY,
+        None => HURRY_COPY_UNKNOWN,
+    }]
+    .fetch_add(1, Relaxed);
+}
+
+impl HostHeap {
+    /// A texture slot's new view is hurried ([`meanwhile`]): the next draw
+    /// that picks from the heap runs a texture pass first
+    /// ([`HostHeap::hurry_pass`]), which serves the most recently written
+    /// slots first. `fresh`: the slot showed no texture before.
+    fn hurry(&self, fresh: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.hurry.pending.fetch_add(1, Relaxed);
+        HURRY[HURRY_MARKED].fetch_add(1, Relaxed);
+        HURRY[HURRY_MARKED_FRESH].fetch_add(u64::from(fresh), Relaxed);
+    }
+
+    /// `VICTORY_KEEP_SHOWN=3`: whether a draw about to pick from this heap
+    /// runs the texture pass again first (`crate::draw`), and the guard to
+    /// hold while it does. Only once this frame's own pass ran (it serves
+    /// what was written before it), with slots hurried since, and at most
+    /// [`hurry_most`] times a frame. Without it a slot written after the
+    /// frame's pass waited for the next frame's: a frame or more of the old
+    /// texture (or the neutral one) for draws that read the new one.
+    pub(crate) fn hurry_pass(&self, frame: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !hurry_on() || self.hurry.pending.load(Relaxed) == 0 {
+            return None;
+        }
+        if self.hurry.frame.swap(frame, Relaxed) != frame {
+            self.hurry.passes.store(0, Relaxed);
+        }
+        let passes = self.hurry.passes.load(Relaxed);
+        let most = hurry_most();
+        if !hurry_due(self.hurry.pending.load(Relaxed), self.buffer_frame.load(Relaxed) == frame, passes, most) {
+            if passes == most && self.hurry.passes.compare_exchange(most, most + 1, Relaxed, Relaxed).is_ok() {
+                HURRY[HURRY_CAPPED].fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        let Ok(guard) = self.hurry.pass.try_lock() else {
+            HURRY[HURRY_BUSY].fetch_add(1, Relaxed);
+            return None;
+        };
+        let taken = self.hurry.pending.swap(0, Relaxed);
+        if taken == 0 {
+            return None;
+        }
+        self.hurry.passes.fetch_add(1, Relaxed);
+        HURRY[HURRY_PASSES].fetch_add(1, Relaxed);
+        HURRY[HURRY_TAKEN].fetch_add(taken, Relaxed);
+        Some(guard)
+    }
+
+    /// The guard the frame's own texture pass holds while it runs, with
+    /// `VICTORY_KEEP_SHOWN=3` (no hurry pass runs beside it); else none.
+    pub(crate) fn texture_pass_guard(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        hurry_on().then(|| self.hurry.pass.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -8500,6 +8712,46 @@ mod tests {
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
         }
+    }
+
+    /// `VICTORY_KEEP_SHOWN=3`: kept as at 2, and every new texture but
+    /// another view of the one shown is hurried; below 3 nothing changes.
+    #[test]
+    fn mode_3_keeps_as_2_and_hurries_new_textures() {
+        let all = [Some(Kin::Same), Some(Kin::Moved), Some(Kin::Sized), Some(Kin::Other), Some(Kin::None), None];
+        for kin in all {
+            for keep in 0..=2 {
+                for texture in [false, true] {
+                    let m = meanwhile(keep, kin, texture);
+                    assert_eq!(m.kept, kin.is_some_and(|k| k.kept(keep)), "{keep} {kin:?}");
+                    assert!(!m.hurry, "{keep} {kin:?}: hurried below 3");
+                }
+            }
+            // Kept as at 2.
+            assert_eq!(meanwhile(3, kin, true).kept, meanwhile(2, kin, true).kept, "{kin:?}");
+            // A buffer view is the buffer pass's, never hurried.
+            assert!(!meanwhile(3, kin, false).hurry, "{kin:?}");
+        }
+        for kin in [Some(Kin::Moved), Some(Kin::Sized), Some(Kin::Other), Some(Kin::None), None] {
+            assert!(meanwhile(3, kin, true).hurry, "{kin:?}");
+        }
+        // Another view of the texture shown: shown from its copy, no hurry.
+        assert_eq!(meanwhile(3, Some(Kin::Same), true), Meanwhile { kept: true, hurry: false });
+        // Of another dimension: not kept (no stand-in a shader can read).
+        assert_eq!(meanwhile(3, Some(Kin::None), true), Meanwhile { kept: false, hurry: true });
+    }
+
+    /// A hurry pass runs only for slots pending, after the frame's own pass,
+    /// and within the frame's count.
+    #[test]
+    fn a_hurry_pass_waits_for_the_frames_pass_and_its_count() {
+        assert!(hurry_due(1, true, 0, 4));
+        assert!(hurry_due(9, true, 3, 4));
+        assert!(!hurry_due(0, true, 0, 4), "nothing pending");
+        assert!(!hurry_due(1, false, 0, 4), "the frame's pass takes them");
+        assert!(!hurry_due(1, true, 4, 4), "the count reached");
+        assert!(!hurry_due(1, true, 5, 4), "the count reached, noted");
+        assert!(!hurry_due(1, true, 0, 0), "VICTORY_HURRY_PASSES=0");
     }
 
     /// A constant buffer view larger than the host takes is cut to what it

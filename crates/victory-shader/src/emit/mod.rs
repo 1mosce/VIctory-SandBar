@@ -82,11 +82,15 @@
 
 mod bitcode;
 #[cfg(test)]
+mod card_cost_tests;
+#[cfg(test)]
 mod census_tests;
 #[cfg(test)]
 mod folded_join_tests;
+#[cfg(test)]
+mod keep_old_tests;
 mod container;
-mod cost;
+pub(crate) mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
@@ -934,6 +938,17 @@ fn emit_strict(
                 false
             }
         };
+        // The reflections' and the screen probes' programs (`lower::wide_fallback_skipped`,
+        // `VICTORY_WAVE_WIDE_FALLBACK_SKIP`) take only the exact forms that cost no barrier:
+        // not folded, not deep skips or wave-wide branches, not the approximate local waves.
+        // In those forms they left white specks on the walls and ceilings indoors and in the
+        // air, a grey wash on the ceilings and glitter in windows; left untranslated, as on
+        // 2026-11-28 when the skip list was made, their dispatches are dropped and the stand-in
+        // for the indirect light lights the rooms (`victory-gpu`'s `ambient`). Folding before
+        // the wave-wide forms (05d1c564, 2026-11-29) had brought them back. `VICTORY_WAVE_WIDE=1`
+        // still widens them; `VICTORY_WAVE_WIDE_FALLBACK_SKIP=` (empty) takes every form again.
+        let skipped =
+            lower::wide_fallback_skipped() && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "1");
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
         let form = |label: &str, p: Option<ir::Program>| {
@@ -1055,6 +1070,44 @@ fn emit_strict(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped && lower::exact64() {
+                // `VICTORY_EXACT64`: folded with its LDS in order, or left out as before
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                    }
+                }
+                if let Ok(shader) = r {
+                    return Ok(shader);
+                }
+            }
+            if !exact && skipped {
+                break;
+            }
+            if !exact && !skipped && !wide_on && pair_first(c) && lower::pair::pair_allowed() {
+                // `VICTORY_PAIR_FIRST`: the pair form before folding, for the programs named
+                // ([`pair_first`]), on the same base as the pair form at the end of the ladder;
+                // a program it does not take goes on as without it.
+                let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep = if several && deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                if several && let Some(base) = bases.into_iter().flatten().next() {
+                    let again = widen(c, native, base, why, WidenMode::All, true);
+                    report("wave-wide branches, halves meeting on their own (VICTORY_PAIR_FIRST)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
@@ -1090,7 +1143,9 @@ fn emit_strict(
                 // exact 64-lane semantics without wave-wide barrier transformations
                 // that break reflections/screen-probe passes (`WIDE_SKIP_DEFAULT`),
                 // capped to 255 host VGPRs so >126-VGPR shaders do not spill to VRAM.
-                if crate::fold::enabled() && fold_named(c) && crate::fold::fits_host_regs(native.vgprs)
+                if crate::fold::enabled()
+                    && fold_named(c)
+                    && (crate::fold::fits_host_regs(native.vgprs) || fold_first(c))
                     && let Ok(shader) = try_fold()
                 {
                     return Ok(shader);
@@ -1150,7 +1205,7 @@ fn emit_strict(
                 }
             }
         }
-        if local_on && !exact_only {
+        if local_on && !exact_only && !skipped {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {
@@ -1179,7 +1234,7 @@ fn emit_strict(
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
-        if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
+        if several && !wide_on && !wide_off && !skipped && lower::pair::pair_allowed() {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
             let bases = [
@@ -1196,7 +1251,7 @@ fn emit_strict(
                 }
             }
         }
-        if crate::fold::enabled() && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
+        if crate::fold::enabled() && !skipped && fold_named(c) && !crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = try_fold()
         {
             return Ok(shader);
@@ -1206,7 +1261,7 @@ fn emit_strict(
         // compute programs in v2026.11.29.02, and foliage flickered from an empty
         // shader cache). Those few are folded after all; `VICTORY_WAVE_FOLDED=0`
         // leaves them out.
-        if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+        if !crate::fold::enabled() && crate::fold::last_resort() && !skipped && fold_named(c) {
             let r = folded(c, native, why);
             if why {
                 match &r {
@@ -1226,7 +1281,9 @@ fn emit_strict(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+                // (not the reflections' and screen probes' programs: see `skipped` above)
+                && (!lower::wide_fallback_skipped() || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), WidenMode::All, false);
             match again {
@@ -1534,26 +1591,85 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// indoors on an RTX 5070, where many lights meet many particles.
 const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 
+/// The water's tiled light (`water_shading:CS_TransmissionVolumetrics_Tiled`, `_Tiled_LocalLights`
+/// and the submerged ones, the title, 1.0.2.1). `_Tiled_LocalLights` holds 156 console VGPRs, past
+/// the cap that folds before the wave-wide branches, and in the wave-wide form it leaves whole
+/// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
+/// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
+const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
+
+/// The tiled shadow programs (`CS_ShadowRenderTiledCascades`, `...CascadesAlpha` and
+/// `...Misc`, groups of 256): folded by default, at twice the work per host lane.
+const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
+
+/// Programs given the pair form (wave-wide branches, each console wave's two host waves
+/// meeting on their own, [`lower::pair`]) before folding: `VICTORY_PAIR_FIRST=1` names
+/// [`PAIR_FIRST_BY_DEFAULT`], `VICTORY_PAIR_FIRST=<text>,...` the programs holding one of the
+/// texts; unset, `0` or empty: none (off). Part of the translation: the shader cache keys on it.
+fn pair_first(c: &Container) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIR_FIRST.get() {
+        return on && container_holds(c, &pair_first_texts(Some(vec!["1".into()])));
+    }
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| pair_first_texts(env_texts("VICTORY_PAIR_FIRST")));
+    container_holds(c, first)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pair_first`] (on: the default programs), for its thread only.
+    pub(crate) static TEST_PAIR_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn pair_first_texts(set: Option<Vec<String>>) -> Vec<String> {
+    match set {
+        Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
+        Some(t) if t == ["0"] => Vec::new(),
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
+/// The texts of a comma-separated list in the environment variable `name`, if it is set.
+fn env_texts(name: &str) -> Option<Vec<String>> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+}
+
+/// Whether a part of `c` holds one of `texts` (a program name, `CS_ShadowRender`...).
+fn container_holds(c: &Container, texts: &[String]) -> bool {
+    texts.iter().any(|t| {
+        let t = t.as_bytes();
+        c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
+    })
+}
+
 fn fold_named(c: &Container) -> bool {
     type Texts = std::sync::OnceLock<Option<Vec<String>>>;
     static ONLY: Texts = std::sync::OnceLock::new();
     static SKIP: Texts = std::sync::OnceLock::new();
-    let texts = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|v| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>())
-    };
-    let holds = |list: &Vec<String>| {
-        list.iter().any(|t| {
-            let t = t.as_bytes();
-            c.parts.iter().any(|p| p.data.windows(t.len()).any(|w| w == t))
-        })
-    };
-    let only = ONLY.get_or_init(|| texts("VICTORY_WAVE_FOLDED_ONLY"));
+    let only = ONLY.get_or_init(|| env_texts("VICTORY_WAVE_FOLDED_ONLY"));
     let skip = SKIP.get_or_init(|| {
-        texts("VICTORY_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
+        env_texts("VICTORY_WAVE_FOLDED_SKIP").or_else(|| Some(UNFOLDED_BY_DEFAULT.iter().map(|t| t.to_string()).collect()))
     });
-    only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
+    only.as_ref().is_none_or(|l| container_holds(c, l)) && !skip.as_ref().is_some_and(|l| container_holds(c, l))
+}
+
+/// Programs folded before the wave-wide branches even past [`crate::fold::fits_host_regs`]:
+/// `VICTORY_WAVE_FOLDED_FIRST=<text>,...`; unset, [`FOLDED_FIRST_BY_DEFAULT`]; set empty, none.
+fn fold_first(c: &Container) -> bool {
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| {
+        env_texts("VICTORY_WAVE_FOLDED_FIRST")
+            .unwrap_or_else(|| FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect())
+    });
+    fold_first_in(c, first)
+}
+
+fn fold_first_in(c: &Container, first: &[String]) -> bool {
+    container_holds(c, first)
 }
 
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
@@ -2197,6 +2313,48 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// `VICTORY_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
+    /// folded, with barriers around their LDS that the plain fold has not. From
+    /// `VICTORY_EXACT64_SHADERS` or the bench folder's `<hash>.compute.cdxil`; skipped without.
+    #[test]
+    fn refused_programs_fold_with_ordered_lds() {
+        let dir = std::env::var_os("VICTORY_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\VIctory\target\bench\shaders"));
+        for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
+                eprintln!("no {hash}; skipped");
+                continue;
+            };
+            let c = crate::dxbc::Container::parse(&bytes).expect("container");
+            let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("part");
+            let native = crate::native_programs(part.data)
+                .expect("programs")
+                .into_iter()
+                .find(|p| p.stage == crate::native::HwStage::Cs)
+                .expect("compute");
+            let plain = super::with_program(hash, || super::folded(&c, &native, false)).expect("folded");
+            let exact = super::with_program(hash, || super::lower::with_exact_lds(|| super::folded(&c, &native, false)))
+                .unwrap_or_else(|e| panic!("{hash} folded exactly: {e}"));
+            eprintln!("{hash}: {} bytes of DXIL plain, {} exact", plain.dxil.len(), exact.dxil.len());
+            assert_ne!(plain.dxil, exact.dxil, "{hash}: no barrier added");
+        }
+    }
+
+    #[test]
+    fn the_waters_tiled_light_is_folded_first() {
+        use crate::dxbc::{Container, FourCC, Part};
+        let first: Vec<String> = super::FOLDED_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect();
+        let holding = |data: &'static [u8]| Container {
+            digest: [0; 16],
+            version: (0, 0),
+            parts: vec![Part { fourcc: FourCC(*b"STAT"), offset: 0, data }],
+        };
+        assert!(super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled_LocalLights"), &first));
+        assert!(!super::fold_first_in(&holding(b"ptfx_CS_lightAtlas_Sprite"), &first));
+        assert!(!super::fold_first_in(&holding(b"water_shading:CS_TransmissionVolumetrics_Tiled"), &[]));
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

@@ -45,6 +45,8 @@ mod minmax;
 mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
+pub(crate) mod keep_old;
+pub(crate) mod lds_batch;
 
 type Why = &'static str;
 
@@ -94,6 +96,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether the program emitted a loop-cap `abort_block` exit.
+    #[cfg(test)]
+    pub has_abort: bool,
     /// Group barriers emitted (a wait for every thread of the group).
     #[cfg(test)]
     pub group_barriers: u32,
@@ -251,7 +256,7 @@ const POPS_PACKER: u16 = 25;
 const POPS_EXITING: u8 = 239;
 
 /// Whether pixel float colour outputs are held to the console's HDR range
-/// `[-65024, 65024]` (`VICTORY_HDR_CLAMP=0`: off). From aki-gta6/aki-runtime
+/// `[-65024, 65024]` (`VICTORY_HDR_CLAMP=0`: off). From aki-runtime
 /// 01f6f31 via ProjectLeonida/mandy 1411b6c.
 fn hdr_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -475,6 +480,14 @@ struct Lower<'a> {
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
+    /// Wave-uniform (`!per_lane`) heap slot indices queued for the current IR
+    /// block, flushed together under one `waveIsFirstLane` guard so back-to-back
+    /// texture fetches stay unsplit.
+    block_marks: Vec<V>,
+    /// Whether this pixel shader emitted a real pixel discard (`pixel_mask`,
+    /// conditional done export, or `LaneExit::End` without a done export),
+    /// distinct from `abort_block`'s loop-cap safety exit.
+    emitted_real_discard: bool,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -537,6 +550,14 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// Guarded VGPR writes whose old value no lane reads ([`keep_old::free_writes`],
+    /// `VICTORY_GUARD_LIVENESS=1`): lowered without the select that keeps it.
+    keep_free: HashSet<Value>,
+    /// LDS accesses only one half of the console wave makes ([`lds_batch::one_half`],
+    /// `VICTORY_LDS_BATCH=1`), and the half of the last LDS access lowered, if it was such
+    /// an access that met (or was batched), with its block and index.
+    one_half: HashMap<(usize, usize), u8>,
+    lds_batch: Option<(usize, usize, u8)>,
     /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
     every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
@@ -735,7 +756,7 @@ pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
     LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
-    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
+    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped, exact64,
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
@@ -760,6 +781,8 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -861,6 +884,23 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     let was = FOLDED.replace(true);
     let r = f();
     FOLDED.set(was);
+    r
+}
+
+/// Lowers a folded program (`with_folded`) with its LDS accesses in order across the host
+/// wave's lanes (`VICTORY_EXACT64`): a group barrier before each LDS access in a block every
+/// lane runs, an LDS fence before the others. The console's wave64 runs each LDS instruction
+/// on all 64 lanes before the next one, and these programs exchange through LDS with no
+/// `s_barrier` (one wave a group). On the host the 32 threads of the folded group are one
+/// warp, but neither DXIL nor the driver orders one thread's groupshared store before another
+/// thread's load without a barrier: NVIDIA's independent thread scheduling runs the lanes of
+/// a warp at different times past divergent code, and the compiler may keep or move LDS
+/// values across code it believes no other thread writes. A barrier of a one-warp group costs
+/// a few cycles.
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_LDS.replace(true);
+    let r = f();
+    EXACT_LDS.set(was);
     r
 }
 
@@ -1568,6 +1608,14 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // `with_exact_lds`: a folded program's LDS accesses in order across its lanes
+        if FOLDED.get() && EXACT_LDS.get() && s.lds_dwords > 0 && !split_lds
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            split_lds = true;
+            let n = all.len();
+            lds_meet = Some((all, vec![(false, false); n]));
+        }
         // Room for one dword pair per console wave per meet, behind the program's LDS.
         // A site that does not fit is refused rather than declared past the host's 32 KiB.
         let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
@@ -1783,6 +1831,8 @@ impl<'a> Lower<'a> {
             heap_indices: HashMap::new(),
             marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
+            block_marks: Vec::new(),
+            emitted_real_discard: false,
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -1891,6 +1941,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
             partial_active: None,
+            keep_free: keep_old::free_writes(p, x.st),
+            one_half: match x.native.io {
+                StageIo::Cs(cs) => lds_batch::one_half(p, x.st, cs.threads),
+                _ => HashMap::new(),
+            },
+            lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
         }
     }
@@ -2656,6 +2712,7 @@ impl<'a> Lower<'a> {
                     self.mode16 = round16::after(&p.blocks[b].insts[i], self.mode16);
                 }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    self.flush_block_marks();
                     for j in i + 1..end {
                         let inst = &p.blocks[b].insts[j];
                         if whole_wave_side_effect(inst) {
@@ -2671,6 +2728,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.flush_block_marks();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -2705,6 +2763,34 @@ impl<'a> Lower<'a> {
             MEET_LDS_READS.store(self.lds_reads, std::sync::atomic::Ordering::Relaxed);
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
+        // Adding `SLOT_SAMPLED` gives an otherwise UAV-free pixel shader a UAV,
+        // which causes D3D12/NVIDIA hardware to disable automatic early-Z and
+        // shade occluded pixels in full. Restore `EARLY_DEPTH_STENCIL` when
+        // `SLOT_SAMPLED` is the shader's only UAV, the console itself chose an
+        // early-Z order (`Z_ORDER` 1 = EARLY_Z_THEN_LATE_Z, 3 = EARLY_Z_THEN_RE_Z,
+        // or `DEPTH_BEFORE_SHADER`), and the shader neither discards, asks for
+        // kill/coverage/no-op/ROV execution, nor exports depth, stencil, or coverage.
+        // `DB_SHADER_CONTROL`: KILL_ENABLE (6), COVERAGE_TO_MASK_ENABLE (7),
+        // EXEC_ON_HIER_FAIL (9), EXEC_ON_NOOP (10), CONSERVATIVE_Z_EXPORT (13..14),
+        // PRIMITIVE_ORDERED_PIXEL_SHADER (15).
+        const DB_SHADER_CONTROL_NO_EARLY_Z: u32 =
+            (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (3 << 13) | (1 << 15);
+        if self.s.pixel
+            && self.s.flags & (flags::EARLY_DEPTH_STENCIL | flags::ROVS) == 0
+            && !self.writes_uavs
+            && !self.s.has_heap_uav
+            && !self.emitted_real_discard
+            && self.s.root_uavs.len() == 1
+            && self.s.root_uavs[0].0 == super::shader::SLOT_SAMPLED
+            && let StageIo::Ps { db_shader_control, .. } = &self.x.native.io
+            && (matches!((*db_shader_control >> 4) & 3, 1 | 3)
+                || (*db_shader_control & super::DEPTH_BEFORE_SHADER) != 0)
+            && *db_shader_control & DB_SHADER_CONTROL_NO_EARLY_Z == 0
+            && super::early_depth_of(*db_shader_control | super::DEPTH_BEFORE_SHADER, &self.s.outputs, true)
+                == super::EarlyDepth::Given
+        {
+            self.s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         super::mesh_link::apply(&mut self.s);
         Ok(Lowered {
             wave_size,
@@ -2718,6 +2804,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            has_abort: self.abort.is_some(),
             #[cfg(test)]
             group_barriers: self.group_barriers,
             #[cfg(test)]
@@ -2960,6 +3048,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let kill = self.s.m.cmp(entry, pred::EQ, bit, zero);
         self.s.op(entry, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        self.emitted_real_discard = true;
         Ok(())
     }
 
@@ -4561,6 +4650,12 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        let constant = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b));
+        match super::cost::legacy_mul_form(super::cost::on(super::cost::Rewrite::LegacyMulForms), a == b, constant) {
+            super::cost::LegacyForm::Plain => return m,
+            super::cost::LegacyForm::PlusZero => return self.s.m.bin(c, Bin::Add, m, zero),
+            super::cost::LegacyForm::Tested => {}
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -5471,8 +5566,11 @@ impl<'a> Lower<'a> {
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
         let Some(new) = inst.write(reg) else { return };
+        // (no lane reads the old value where the guard is clear: [`keep_old`]; not with lanes
+        // past a dispatch count, whose guard is another)
+        let keep = guard.is_some() && !(self.partial_active.is_none() && self.keep_free.contains(&new));
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = match inst.read(reg).map(|o| self.i32_of(o)) {
                     Some(Ok(o)) => o,
                     // The validator refuses reads of undef.
@@ -5677,9 +5775,16 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+            // Outputs past the cap even at the lane count (71 of the
+            // title's programs: 128 lanes, 65 to 71 scalars a vertex) keep
+            // the lane count: a lower one would drop the vertices of the
+            // lanes past it, which the title's meshlets use. Such a
+            // program is only a template: a pipeline takes it linked to
+            // its pixel program, without the outputs that one never reads
+            // (`mesh_link`), which fits.
+            // shortcut: with `VICTORY_MESH_LINK=0`, or for a pair that does
+            // not fit linked either, the template itself is what the host
+            // gets (drivers take it; the validator does not).
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
             if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
@@ -6776,13 +6881,30 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
+        // A run of LDS accesses one half of the console wave makes, in one block, needs the
+        // host waves to meet before its first only ([`lds_batch`]): an access of the half the
+        // access before it in the block was of, which met (or was such an access itself), with
+        // no other LDS access lowered in between.
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop");
+        let half = if lds_access { self.one_half.get(&(b, i)).copied() } else { None };
+        let batched = half.is_some_and(|h| matches!(self.lds_batch, Some((pb, pi, ph)) if pb == b && pi < i && ph == h));
+        let mut met = false;
+        if !lds_access
+            && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
+        {
+            self.lds_batch = None;
+        }
         if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
+            && lds_access
             && !self.lds_unordered.contains(&(b, i))
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
+                // (`with_exact_lds`: where not every lane runs, a fence; no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
@@ -6804,12 +6926,22 @@ impl<'a> Lower<'a> {
                         self.cur = self.order_waves(self.cur, self.reached_by_group());
                     }
                     self.lds_run = Some(write);
+                } else if batched {
+                    // (the run's first access met: the other half has made no LDS access since)
+                    met = true;
                 } else {
                     // the two host waves of a console wave meet before each LDS access: what the
                     // other half wrote is visible, and what it still reads is not overwritten
                     self.meet();
+                    met = true;
                 }
             }
+        }
+        if lds_access {
+            self.lds_batch = match half {
+                Some(h) if met => Some((b, i, h)),
+                _ => None,
+            };
         }
         let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
             self.uav_sync();
@@ -6835,6 +6967,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.flush_block_marks();
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -6892,7 +7025,12 @@ impl<'a> Lower<'a> {
                 done
             }
             Fields::Buffer { .. } => self.buffer(inst, b, i),
-            Fields::Exp { .. } => self.export(b, i),
+            Fields::Exp { .. } => {
+                if self.s.pixel {
+                    self.flush_block_marks();
+                }
+                self.export(b, i)
+            }
             Fields::Ds { .. } => self.ds(inst, b, i),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
@@ -8668,14 +8806,14 @@ impl<'a> Lower<'a> {
     }
 
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
-    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. For
-    /// wave-uniform handles (`!per_lane`, the vast majority of texture
-    /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
-    /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
-    /// and the atomic OR runs only for a bit not set yet. Skips emitting a
-    /// duplicate mark when a dominating IR block already marked the same slot.
+    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. Wave-uniform
+    /// handles (`!per_lane`, the vast majority of texture samples) are batched per
+    /// IR block and emitted under a single `WaveIsFirstLane` guard
+    /// ([`Self::flush_block_marks`]) so back-to-back texture fetches stay unsplit.
+    /// Per-lane handles (`per_lane`) emit directly without adding `WAVE_OPS`.
+    /// Skips emitting a duplicate mark when a dominating IR block already marked
+    /// the same slot.
     fn mark_sampled(&mut self, h: V) {
-        use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
         let Some(&(index, per_lane, key)) = self.heap_indices.get(&h) else {
             return;
         };
@@ -8703,13 +8841,34 @@ impl<'a> Lower<'a> {
                 .or_default()
                 .push(cur_ir);
         }
-        let wave_at = if !per_lane {
-            let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
-            self.s.flags |= flags::WAVE_OPS;
-            Some(self.begin_guarded(Some(first)))
-        } else {
-            None
-        };
+        if !per_lane {
+            if !self.block_marks.contains(&index) {
+                self.block_marks.push(index);
+            }
+            return;
+        }
+        self.emit_sampled_mark(index);
+    }
+
+    /// Emits all wave-uniform (`!per_lane`) sampled-slot marks queued in the
+    /// current IR block under a single `WaveIsFirstLane` guard.
+    fn flush_block_marks(&mut self) {
+        if self.block_marks.is_empty() {
+            return;
+        }
+        let indices = std::mem::take(&mut self.block_marks);
+        let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let wave_at = self.begin_guarded(Some(first));
+        for index in indices {
+            self.emit_sampled_mark(index);
+        }
+        self.end_guarded(wave_at, &[]);
+    }
+
+    /// Reads the `SLOT_SAMPLED` word for `index` and atomically sets its bit if clear.
+    fn emit_sampled_mark(&mut self, index: V) {
+        use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let marks = self.s.root_uav_handle(SLOT_SAMPLED);
         let c = self.cur;
@@ -8734,9 +8893,6 @@ impl<'a> Lower<'a> {
         self.s
             .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, byte, iu, iu, bit]);
         self.end_guarded(at, &[]);
-        if let Some(wave_at) = wave_at {
-            self.end_guarded(wave_at, &[]);
-        }
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -14169,6 +14325,7 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.emitted_real_discard = true;
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -14592,6 +14749,7 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.emitted_real_discard = true;
                 }
                 // (a lane leaving takes its half's count of lanes in the program down)
                 let here = self.cur;

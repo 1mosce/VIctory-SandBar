@@ -20,7 +20,7 @@ protection per range (`shadow::title_memory_protection`, fed by `xmem`):
 | `cpu-only` | no GPU bits | the GPU reaches it only through another mapping of the pages |
 | `unknown` | no protection recorded | not the title's XMem memory |
 
-In GTA VI: about 1.3 GB coherent, 3 GB write-combined, 4 GB non-coherent, and the 16 GB page pool
+In the title: about 1.3 GB coherent, 3 GB write-combined, 4 GB non-coherent, and the 16 GB page pool
 (`cpu-only` view with a GPU twin).
 
 ## Switches

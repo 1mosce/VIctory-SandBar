@@ -4079,7 +4079,9 @@ pub struct WorkingSet {
 }
 
 /// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
+/// and what it uses: by default our process's commit, the layer's own
+/// memory included; with `VICTORY_TITLE_MEMORY=own`, the title's own
+/// ([`victory_gpu::procmem::title_own`]).
 fn title_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -4089,7 +4091,27 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    let own = title_memory_own().then(victory_gpu::procmem::title_own).flatten();
+    (limit, title_used(counters.PagefileUsage, own))
+}
+
+/// `VICTORY_TITLE_MEMORY=own`: the title is told what it holds itself, not
+/// all the process has committed. The process's commit is the layer's
+/// memory too (host copies of title memory, translated shaders, the card's
+/// driver: 20 to 30 GB in a long run), so against a limit of some 7.7 GB
+/// (Series S) or 13.5 GB (Series X) the title read 0 MB available and a
+/// load of 100 a few minutes in (#4547: then a null read in the safehouse
+/// task's prestream). Off by default until runs show what the title does
+/// with the room.
+fn title_memory_own() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| std::env::var("VICTORY_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("own")))
+}
+
+/// What the title is told it uses: its own memory when that is asked for and
+/// known (a process-memory walk has run), else the process's commit.
+fn title_used(process_commit: usize, own: Option<u64>) -> usize {
+    own.map_or(process_commit, |own| usize::try_from(own).unwrap_or(usize::MAX))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -4101,7 +4123,8 @@ fn title_memory() -> (usize, usize) {
 /// What the console answers here is not known; this is
 /// what the console's own memory figures imply. "Used" is all our process
 /// has committed (see [`XMemGetWorkingSetStatistics`]), so in a long run
-/// nothing may read as available.
+/// nothing may read as available; `VICTORY_TITLE_MEMORY=own` tells the
+/// title's own instead ([`title_memory`]).
 pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL {
     // SAFETY: the title's structure, passed on as it gave it.
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
@@ -4154,9 +4177,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
     // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // shortcut: by default the figure is not the title's own memory alone
+    // (its heaps and the pages it mapped); `VICTORY_TITLE_MEMORY=own` counts
+    // those ([`title_memory`]).
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -4964,6 +4987,22 @@ mod tests {
         // More committed than the limit: nothing available, fully loaded.
         title_memory_status(&mut s, 10 << 30, 27 << 30);
         assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100));
+    }
+
+    /// `VICTORY_TITLE_MEMORY=own`: the title's own memory once known, the
+    /// process's commit until then. The figures of #4547: a Series S limit
+    /// of 7,776 MB, a process of 29,750 MB, a title of about 1.3 GB.
+    #[test]
+    fn the_title_is_told_its_own_memory_when_asked() {
+        let (limit, process, own) = (7776u64 << 20, 29750usize << 20, 1300u64 << 20);
+        assert_eq!(title_used(process, None), process, "unknown: the process's commit, as before");
+        assert_eq!(title_used(process, Some(own)), own as usize);
+        // SAFETY: plain data; zero is a valid value.
+        let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        title_memory_status(&mut s, limit, process as u64);
+        assert_eq!((s.ullAvailPhys, s.dwMemoryLoad), (0, 100), "the process's commit: no room at all");
+        title_memory_status(&mut s, limit, title_used(process, Some(own)) as u64);
+        assert_eq!((s.ullAvailPhys >> 20, s.dwMemoryLoad), (6476, 16), "its own: the room it has");
     }
 
     #[test]

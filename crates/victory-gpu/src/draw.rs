@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::host::Trim;
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -760,9 +761,10 @@ impl State {
     }
 
     fn release_dynamic_slots(&mut self) {
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n, true);
-        }
+        // One `SHADER_HEAPS` read and one heap lock per (heap, id), not per range: most
+        // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
+        crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        self.dynamic.clear();
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -781,15 +783,15 @@ impl State {
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
-        self.dynamic.clear();
+        self.dynamic.trim();
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
-        self.fresh_tables.clear();
+        self.fresh_tables.trim();
         self.recording = 0;
-        self.root_srv_slots.clear();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = true;
     }
@@ -2077,10 +2079,10 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
-        self.fresh_tables.clear();
-        self.root_srv_slots.clear();
+        self.fresh_tables.trim();
+        self.root_srv_slots.trim();
         self.root_uav_slots.clear();
-        self.root_views.clear();
+        self.root_views.trim();
         self.root_tails.clear();
         self.tables_gone = false;
         self.recording = 0;
@@ -2658,7 +2660,6 @@ impl State {
     /// the host list).
     fn mirror_light(&self, list: &HostList) -> bool {
         const RENDER_TARGET: u32 = 0x4;
-        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let (Some(&lit), Some(colour)) = (self.targets.first(), crate::mirror::colour()) else {
             return false;
         };
@@ -2676,7 +2677,11 @@ impl State {
             (None, None) => return false,
         };
         crate::list::ensure_state(list, lit as This, RENDER_TARGET);
-        crate::list::ensure_state(list, colour as This, PIXEL_SHADER_RESOURCE);
+        // Both shader read states (0xC0), not pixel-only (0x80): graphics
+        // root descriptor tables are DATA_STATIC_WHILE_SET_AT_EXECUTE across
+        // all stages, so leaving `colour` in 0x80 tripped D3D12 debug layer
+        // message 538 on later draws that bound it.
+        crate::list::ensure_state(list, colour as This, SHADER_RESOURCE);
         crate::mirror::light(list, lit as This, colour as This, rect)
     }
 
@@ -2809,10 +2814,14 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
-            }
+            // Always ask `ensure_state` rather than gating on `last_depth_state`:
+            // a compute dispatch, copy, or other pass on the same list can move
+            // `self.depth` to `SHADER_RESOURCE` (0xC0) without clearing
+            // `last_depth_state`, which left draws missing `DEPTH_READ` (D3D12
+            // debug layer message 538). `HostList::transition` is a no-op when
+            // the list's tracked state already matches.
+            crate::list::ensure_state(list, self.depth as This, state);
+            self.last_depth_state = state;
         }
         true
     }
@@ -2830,6 +2839,21 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
         let l = &list.list;
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`). Set before `early_textures` so an
+        // early texture pass sees it too; a compute dispatch may move bound
+        // targets or depth to shader/UAV states, so mark them for re-sync on
+        // the next draw.
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            if compute {
+                self.targets_synced = false;
+                self.last_depth_state = 0;
+            }
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2890,14 +2914,6 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         // A mesh pipeline is not left bound under a pipeline of another
         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
         // is bound again, with its root signature (and the topology, which a
@@ -3521,6 +3537,12 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        // `VICTORY_KEEP_SHOWN=3`: texture slots written since the frame's
+        // pass get theirs now, before this draw reads them
+        // (`HostHeap::hurry_pass`).
+        if let Some(_pass) = host.hurry_pass(crate::frame::current()) {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3560,7 +3582,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
+        let pass = host.texture_pass_guard();
         let _ = self.heap_textures(list, heap, host, None);
+        drop(pass);
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -5164,18 +5188,19 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
+    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing structures
+    /// nearly every ray the screen-space march does not resolve reaches it, and it gives each the
+    /// sky's light: on floors seen at a grazing angle, a white grain the title's denoiser cannot
+    /// smooth (play session 2026-11-27, the house's parquet). Left out, those rays keep what the
+    /// screen-space passes found. The transparent layer's runs: left out too, glass reflections
+    /// formed in squares and slow shapes (RTX 5060 Ti, 2026-12-01). Water's are kept: without
+    /// them its reflections hold earlier frames' bytes.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6981,7 +7006,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256

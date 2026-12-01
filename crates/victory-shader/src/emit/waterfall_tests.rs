@@ -641,7 +641,8 @@ fn sampled_marks_deduplicated_along_dominated_paths_only() {
         assert_eq!((reads, atomics), (2, 2), "sibling arms both mark");
     }
 
-    // 4. Two distinct texture slots (offset 0 and offset 32) -> 2 marks.
+    // 4. Two distinct texture slots (offset 0 and offset 32) -> 2 marks,
+    // batched into a single WaveIsFirstLane guard in the same basic block.
     {
         let mut w = preamble();
         w.extend_from_slice(&s_load_x8_off(24, 2, 32)); // s[24:31] = tex1
@@ -653,4 +654,484 @@ fn sampled_marks_deduplicated_along_dominated_paths_only() {
         let (reads, atomics) = lower_and_count(&w);
         assert_eq!((reads, atomics), (2, 2), "distinct slots both mark");
     }
+}
+
+/// Same-block wave-uniform (`!per_lane`) sampled marks are batched under one
+/// `waveIsFirstLane` guard (flushing across barriers) and still mark every
+/// sampled slot on both hardware GPU and WARP.
+#[test]
+fn sampled_marks_batch_uniform_slots_and_mark_every_slot_on_gpu() {
+    use super::bitcode::census;
+    use super::shader::SLOT_SAMPLED;
+
+    let s_mov_lit = |dst: u8, lit: u32| [0xBE80_03FF | (dst as u32) << 16, lit];
+    let s_mov_zero = |dst: u8| 0xBE80_0380 | (dst as u32) << 16;
+    let s_load_x8_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let s_load_x4_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let sample_lz = |vdst: u8, tsr_base: u8| -> [u32; 2] {
+        [
+            0x3C << 26 | 0x21 << 18 | 1 << 8 | 1 << 3,
+            (16u32 >> 2) << 21 | (tsr_base as u32 >> 2) << 16 | (vdst as u32) << 8 | 2,
+        ]
+    };
+    let v_add_f32 = |vdst: u8, vsrc0: u8, vsrc1: u8| -> u32 {
+        0x06 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (256 + vsrc0 as u32)
+    };
+    let buf_store: [u32; 2] = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 4 << 8];
+    let samp: [u32; 4] = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
+
+    let build_and_count = |words: &[u32]| -> (HostShader, u32, u32) {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 16,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 16,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        super::lower::SAMPLED_MARKS_HERE.set(Some(true));
+        let lowered = census::counting(|| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        })
+        .expect("lower");
+        super::lower::SAMPLED_MARKS_HERE.set(None);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+        }
+        let c = census::take(&lowered.dxil).expect("census");
+        let atomics = c.counts[census::KINDS.iter().position(|&k| k == "atomic").unwrap()];
+        let wave_ops = c.counts[census::KINDS.iter().position(|&k| k == "wave_op").unwrap()];
+        let static_samplers = lowered
+            .samplers
+            .iter()
+            .map(|&words| super::sampler::StaticSampler::from_words(words))
+            .collect();
+        let shader = HostShader {
+            ray_queries: Default::default(),
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers,
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        (shader, atomics, wave_ops)
+    };
+
+    let make = |with_barrier: bool| {
+        let mut w = Vec::new();
+        w.push(0xBE80_0300 | (2 << 16)); // s_mov_b32 s2, s0
+        w.push(s_mov_zero(3));
+        w.extend_from_slice(&s_load_x8_off(8, 2, 0)); // s[8:15] = tex0
+        w.extend_from_slice(&s_load_x8_off(24, 2, 32)); // s[24:31] = tex1
+        w.extend_from_slice(&s_load_x4_off(20, 2, 64)); // s[20:23] = raw UAV
+        for (i, &sw) in samp.iter().enumerate() {
+            w.extend_from_slice(&s_mov_lit(16 + i as u8, sw));
+        }
+        w.push(0x7E00_02F0 | (2 << 17));
+        w.push(0x7E00_02F0 | (3 << 17));
+        w.extend_from_slice(&sample_lz(4, 8));
+        if with_barrier {
+            w.push(0xBF8A_0000); // s_barrier
+        }
+        w.extend_from_slice(&sample_lz(5, 24));
+        w.push(v_add_f32(4, 4, 5));
+        w.extend_from_slice(&buf_store);
+        w.push(0xBF81_0000);
+        w
+    };
+
+    // Two distinct uniform texture slots in one block share a single waveIsFirstLane guard.
+    let (batched, atomics, wave_ops) = build_and_count(&make(false));
+    assert_eq!((atomics, wave_ops), (2, 1), "same-block uniform marks share one wave guard");
+    assert!(batched.root_uavs.contains(&SLOT_SAMPLED));
+    // A barrier between them flushes the first batch before the barrier.
+    let (_, atomics_b, wave_ops_b) = build_and_count(&make(true));
+    assert_eq!((atomics_b, wave_ops_b), (2, 2), "s_barrier flushes queued marks before the barrier");
+
+    // Execute the batched uniform-mark shader on hardware GPU + WARP and verify both
+    // output sum (1.0 + 2.0 == 3.0) and both sampled-slot bits (0 and 1) in SLOT_SAMPLED.
+    let first = [[1.0f32, 0.0, 0.0, 1.0]];
+    let second = [[2.0f32, 0.0, 0.0, 1.0]];
+    let views = [
+        View::Texture(1, 1, &first),
+        View::Texture(1, 1, &second),
+        View::RawUav(1),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&batched).expect("compute_pipeline");
+        let ud = vec![0u32; batched.user_data_dwords().max(1) as usize];
+        let readbacks = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud)), (1, Root::Uav(vec![0u32; 4]))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(f32::from_bits(readbacks[0][0]), 3.0, "{label}: texture sum mismatch");
+        let marks = readbacks.last().expect("SLOT_SAMPLED readback");
+        assert_eq!(
+            marks[0] & 0b11,
+            0b11,
+            "{label}: batched single wave guard must mark both slot 0 and slot 1"
+        );
+    }
+}
+
+/// Restoring `EARLY_DEPTH_STENCIL` on pixel shaders whose only UAV is
+/// `SLOT_SAMPLED`: enabled for opaque UAV-free pixel shaders (including ones
+/// with loops), and withheld whenever marks are off or the shader discards,
+/// exports depth/stencil/coverage, uses `pixel_mask`, or has its own UAV.
+#[test]
+fn sampled_marks_restore_early_depth_only_when_safe_in_pixel_shaders() {
+    use super::bitcode::census;
+    use super::container::SigElement;
+    use super::shader::SLOT_SAMPLED;
+
+    let s_mov_lit = |dst: u8, lit: u32| [0xBE80_03FF | (dst as u32) << 16, lit];
+    let s_mov_zero = |dst: u8| 0xBE80_0380 | (dst as u32) << 16;
+    let s_load_x8_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let s_load_x4_off = |dst: u8, base: u8, off: u32| {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25 | off,
+        ]
+    };
+    let sample_lz = |vdst: u8, tsr_base: u8| -> [u32; 2] {
+        [
+            0x3C << 26 | 0x21 << 18 | 1 << 8 | 1 << 3,
+            (16u32 >> 2) << 21 | (tsr_base as u32 >> 2) << 16 | (vdst as u32) << 8 | 2,
+        ]
+    };
+    let v_add_f32 = |vdst: u8, vsrc0: u8, vsrc1: u8| -> u32 {
+        0x06 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (256 + vsrc0 as u32)
+    };
+    let exp_mrt0_done = [0xF800_180Fu32, 0x0404_0404]; // exp mrt0, v4, v4, v4, v4 done vm
+    let buf_store: [u32; 2] = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 4 << 8];
+    let buf_load: [u32; 2] = [0x38 << 26 | 0x0C << 18, 0x80 << 24 | (20u32 >> 2) << 16 | 5 << 8];
+    let samp: [u32; 4] = [0x0000_0092, 0x00C0_0000, 0x1850_0000, 0];
+    const EARLY_Z: u32 = 1 << 4; // DB_SHADER_CONTROL.Z_ORDER = EARLY_Z_THEN_LATE_Z
+
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    let depth_out = SigElement {
+        name: "SV_Depth".into(),
+        index: 0,
+        kind: 17,
+        comp: 9,
+        interp: 0,
+        row: None,
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    };
+
+    let lower_ps = |words: &[u32], db_shader_control: u32, outputs: Vec<SigElement>, marks: bool, pixel_mask: bool, with_uav: bool| {
+        let mut used = vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 16,
+            user_data: 0,
+            slot: 0,
+        }];
+        if with_uav {
+            used.push(UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            });
+        }
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 1,
+                    slot: 1,
+                },
+            ],
+            used,
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        super::EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(false)));
+        super::lower::SAMPLED_MARKS_HERE.set(Some(marks));
+        let run_lower = || {
+            census::counting(|| {
+                lower::lower(&lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs,
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+            })
+            .expect("lower")
+        };
+        let lowered = if pixel_mask {
+            super::with_pixel_mask(run_lower)
+        } else {
+            run_lower()
+        };
+        super::lower::SAMPLED_MARKS_HERE.set(None);
+        super::EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
+        }
+        let c = census::take(&lowered.dxil).expect("census");
+        let atomics = c.counts[census::KINDS.iter().position(|&k| k == "atomic").unwrap()];
+        let wave_ops = c.counts[census::KINDS.iter().position(|&k| k == "wave_op").unwrap()];
+        let static_samplers = lowered
+            .samplers
+            .iter()
+            .map(|&words| super::sampler::StaticSampler::from_words(words))
+            .collect();
+        let shader = HostShader {
+            ray_queries: Default::default(),
+            stage: HwStage::Ps,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers,
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+        };
+        (shader, lowered.early_depth, lowered.has_abort, atomics, wave_ops)
+    };
+
+    let ps_preamble = || {
+        let mut w = Vec::new();
+        w.push(0xBE80_0300 | (2 << 16)); // s_mov_b32 s2, s0
+        w.push(s_mov_zero(3));
+        w.extend_from_slice(&s_load_x8_off(8, 2, 0));
+        w.extend_from_slice(&s_load_x8_off(24, 2, 32));
+        for (i, &sw) in samp.iter().enumerate() {
+            w.extend_from_slice(&s_mov_lit(16 + i as u8, sw));
+        }
+        w.push(0x7E00_02F0 | (2 << 17));
+        w.push(0x7E00_02F0 | (3 << 17));
+        w
+    };
+
+    // 1. Opaque UAV-free PS with two textures: restores Early-Z when console Z_ORDER allows it,
+    // batches both marks into 1 wave guard, and stays off when marks are off or console asks LATE_Z/RE_Z.
+    let mut opaque = ps_preamble();
+    opaque.extend_from_slice(&sample_lz(4, 8));
+    opaque.extend_from_slice(&sample_lz(5, 24));
+    opaque.push(v_add_f32(4, 4, 5));
+    opaque.extend_from_slice(&exp_mrt0_done);
+    opaque.push(0xBF81_0000);
+    let (opaque_ps, early, has_abort, atomics, wave_ops) =
+        lower_ps(&opaque, EARLY_Z, vec![target.clone()], true, false, false);
+    assert_eq!(
+        (early, has_abort, opaque_ps.root_uavs.contains(&SLOT_SAMPLED), atomics, wave_ops),
+        (true, false, true, 2, 1)
+    );
+    // EARLY_Z_THEN_RE_Z (3 << 4) and explicit DEPTH_BEFORE_SHADER (1 << 12) also restore Early-Z.
+    assert!(lower_ps(&opaque, 3 << 4, vec![target.clone()], true, false, false).1);
+    assert!(lower_ps(&opaque, 1 << 12, vec![target.clone()], true, false, false).1);
+    // Console LATE_Z (0) and RE_Z (2 << 4) without DEPTH_BEFORE_SHADER must NOT force Early-Z.
+    assert!(!lower_ps(&opaque, 0, vec![target.clone()], true, false, false).1);
+    assert!(!lower_ps(&opaque, 2 << 4, vec![target.clone()], true, false, false).1);
+    // With marks off: early_depth stays false (unchanged).
+    let (off_ps, early_off, _, atomics_off, wave_ops_off) =
+        lower_ps(&opaque, EARLY_Z, vec![target.clone()], false, false, false);
+    assert_eq!((early_off, off_ps.root_uavs.contains(&SLOT_SAMPLED), atomics_off, wave_ops_off), (false, false, 0, 0));
+
+    // 2. Opaque PS with an unconditional-latch loop (`s_branch head` -> emits real `abort_block`
+    // with `dx.op.discard`, no console discard): still restores Early-Z.
+    let mut looped = ps_preamble();
+    looped.extend_from_slice(&sample_lz(4, 8));
+    let head = looped.len();
+    looped.push(0xBF00_8001); // s_cmp_eq_u32 s1, 0
+    let exit_br = looped.len();
+    looped.push(0); // s_cbranch_scc1 done
+    looped.push(v_add_f32(4, 4, 4));
+    let rel = (head as isize - (looped.len() as isize + 1)) as i16 as u16;
+    looped.push(0xBF82_0000 | u32::from(rel)); // s_branch head (unconditional back-edge -> abort_block)
+    let done_pc = looped.len();
+    looped[exit_br] = 0xBF85_0000 | ((done_pc - exit_br - 1) as u32 & 0xFFFF);
+    looped.extend_from_slice(&exp_mrt0_done);
+    looped.push(0xBF81_0000);
+    let (looped_ps, early, has_abort, atomics, wave_ops) =
+        lower_ps(&looped, EARLY_Z, vec![target.clone()], true, false, false);
+    assert!(has_abort, "unconditional back-edge loop must emit abort_block with dx.op.discard");
+    assert_eq!((early, looped_ps.root_uavs.contains(&SLOT_SAMPLED), atomics, wave_ops), (true, true, 1, 1));
+
+    // Both Early-Z-restored pixel shaders (opaque + looped with real abort_block discard) must
+    // compile into real D3D12 graphics pipelines on hardware GPU and WARP.
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (name, ps) in [("opaque", &opaque_ps), ("looped", &looped_ps)] {
+            let vs = super::host::stub_vs(ps).expect("stub_vs");
+            host.pipeline(&vs, ps)
+                .unwrap_or_else(|e| panic!("{label} {name} graphics PSO failed: {e}"));
+        }
+    }
+
+    // 3. PS with DB_SHADER_CONTROL kill/coverage/no-op/conservative-Z/ROV bits: must NOT force Early-Z.
+    for bit in [1 << 6, 1 << 7, 1 << 9, 1 << 10, 1 << 13, 2 << 13, 3 << 13, 1 << 15] {
+        assert!(
+            !lower_ps(&opaque, EARLY_Z | bit, vec![target.clone()], true, false, false).1,
+            "db_shader_control bit {bit:#x} must suppress forced Early-Z"
+        );
+    }
+
+    // 4. PS with pixel_mask discard: must NOT force Early-Z.
+    assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone()], true, true, false).1);
+
+    // 5. PS exporting SV_Depth: must NOT force Early-Z.
+    assert!(!lower_ps(&opaque, EARLY_Z, vec![target.clone(), depth_out], true, false, false).1);
+
+    // 6. PS with a real discard branch (LaneExit::End without done export): must NOT force Early-Z.
+    let mut discarding = ps_preamble();
+    discarding.extend_from_slice(&sample_lz(4, 8));
+    discarding.push(0xBF00_8001); // s_cmp_eq_u32 s1, 0
+    let br = discarding.len();
+    discarding.push(0);
+    discarding.extend_from_slice(&exp_mrt0_done);
+    discarding.push(0xBF81_0000);
+    let kill_pc = discarding.len();
+    discarding.push(0xBF81_0000); // s_endpgm without export -> real discard
+    discarding[br] = 0xBF85_0000 | ((kill_pc - br - 1) as u32 & 0xFFFF);
+    assert!(!lower_ps(&discarding, EARLY_Z, vec![target.clone()], true, false, false).1);
+
+    // 7. PS writing its own UAV: must NOT force Early-Z.
+    let mut with_uav = ps_preamble();
+    with_uav.extend_from_slice(&s_load_x4_off(20, 2, 64));
+    with_uav.extend_from_slice(&sample_lz(4, 8));
+    with_uav.extend_from_slice(&buf_store);
+    with_uav.extend_from_slice(&exp_mrt0_done);
+    with_uav.push(0xBF81_0000);
+    assert!(!lower_ps(&with_uav, EARLY_Z, vec![target.clone()], true, false, true).1);
+
+    // 8. PS with a read-only descriptor-heap UAV (writes_uavs == false, has_heap_uav == true):
+    // must NOT force Early-Z.
+    let mut ro_uav = ps_preamble();
+    ro_uav.extend_from_slice(&s_load_x4_off(20, 2, 64));
+    ro_uav.extend_from_slice(&sample_lz(4, 8));
+    ro_uav.extend_from_slice(&buf_load);
+    ro_uav.push(v_add_f32(4, 4, 5));
+    ro_uav.extend_from_slice(&exp_mrt0_done);
+    ro_uav.push(0xBF81_0000);
+    assert!(!lower_ps(&ro_uav, EARLY_Z, vec![target], true, false, true).1);
 }

@@ -347,6 +347,8 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // RAY TRACING on the card's cores where it has them, for both launchers.
+        crate::play::prefer_hardware_rt_env();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -893,6 +895,15 @@ fn show_keys_in_prompts(
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
+    // `VICTORY_PROFILE=1`: the sampling profiler, its files beside the log
+    // (`victory play` names one), else in `<cache>/logs`.
+    victory_loader::sample_on_request(|| {
+        let beside_log = std::env::var_os("VICTORY_LOG_FILE")
+            .filter(|p| !p.is_empty())
+            .and_then(|p| Some(std::path::PathBuf::from(p).parent()?.to_path_buf()))
+            .filter(|dir| !dir.as_os_str().is_empty());
+        beside_log.or_else(|| cfg.cache_subdir("logs").ok())
+    });
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);

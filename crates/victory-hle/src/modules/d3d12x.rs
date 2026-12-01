@@ -137,6 +137,10 @@ static DATA_IDS: [(&str, Iid); 31] = [
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     victory_loader::log_crash(&format!("VIctory: host GPU failure: {what}"));
+    // The log's last lines (this failure, the removal reason, the
+    // device-removed data) are still queued for the log's thread, which ends
+    // with the process: written first.
+    victory_core::logging::flush(std::time::Duration::from_secs(2));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

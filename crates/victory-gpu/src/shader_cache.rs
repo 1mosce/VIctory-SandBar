@@ -71,7 +71,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 53] = [
+    "VICTORY_EXACT64",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -114,11 +115,16 @@ const KEYED: [&str; 47] = [
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_ONLY",
     "VICTORY_WAVE_FOLDED_SKIP",
+    "VICTORY_WAVE_FOLDED_FIRST",
     "VICTORY_WAVE_PAIR",
     "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_VMEM_ALIGN4",
+    "VICTORY_LEGACY_MUL_FORMS",
+    "VICTORY_GUARD_LIVENESS",
+    "VICTORY_LDS_BATCH",
+    "VICTORY_PAIR_FIRST",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1086,6 +1092,8 @@ mod tests {
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
+            // (the lane-exact model's tests: where the console programs are)
+            "VICTORY_EXACT64_SHADERS",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

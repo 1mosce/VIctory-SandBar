@@ -40,6 +40,11 @@ const QUEUE: usize = 16_384;
 /// Lines dropped because the queue was full, since the last time that was said.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Lines handed to the writing thread, and lines it has written, since the
+/// start ([`flush`]).
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
 /// Where a line goes.
 #[derive(Clone, Copy)]
 enum To {
@@ -71,7 +76,10 @@ impl Drop for Line {
             return;
         }
         let bytes = std::mem::take(&mut self.bytes);
+        // (Counted before the send: the writing thread may write it at once.)
+        QUEUED.fetch_add(1, Ordering::Relaxed);
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send((self.to, bytes)) {
+            QUEUED.fetch_sub(1, Ordering::Relaxed);
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -105,6 +113,7 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
                 }
             }
         }
+        WRITTEN.fetch_add(1, Ordering::Release);
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
@@ -113,6 +122,20 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
                 let _ = file.write_all(note.as_bytes());
             }
         }
+    }
+}
+
+/// Waits, at most `most`, until every line handed to the writing thread
+/// before the call is written: for a process about to end itself
+/// (`TerminateProcess` on a lost GPU device), whose last lines, the reason
+/// among them, were otherwise lost with the thread. Without the writing
+/// thread (`VICTORY_LOG_SYNC=1`) lines are written as they come: nothing to
+/// wait for.
+pub fn flush(most: std::time::Duration) {
+    let target = QUEUED.load(Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    while WRITTEN.load(Ordering::Acquire) < target && start.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 

@@ -1064,12 +1064,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         // priority the workers take the processors nobody of the frame wants. The process
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
+        //
+        // Where the process was not placed on a half (one cache for all cores: a Ryzen 7
+        // 9800X3D), "the processors nobody of the frame wants" are none: the workers are on
+        // the frame's own, and a quarter of them at normal priority does better
+        // ([`shared_workers`]).
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let free = victory_gpu::off_the_frames_cores();
+        let shared = free >= all;
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ => victory_gpu::off_the_frames_cores(),
+            _ if shared => shared_workers(all),
+            _ => free,
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1406,6 +1415,39 @@ pub(crate) mod stream_log {
             result.err().unwrap_or(0)
         ));
     }
+}
+
+/// How many workers unpack where they share the frame's `processors`: a
+/// quarter of them, 2 at least and 8 at most.
+///
+/// When the camera turns the title asks for the textures of what comes into
+/// view, some hundreds of requests a second, and every worker unpacks at
+/// once. Each takes the guards' lock (`victory_gpu`'s `watch`) for the pages
+/// it writes, as the threads a frame waits for do for every refresh; with as
+/// many workers as processors, below normal priority, one of them loses its
+/// processor with the lock held. Driving in traffic on a Ryzen 7 9800X3D
+/// with an RTX 4090, the camera swung round six times for ten seconds
+/// (release builds, 2560x1440, DLSS Quality, no frame generation). In three
+/// timelines of such swings (a tree of 2026-11-29, 16 workers) the workers
+/// stood 1.0 to 1.6 s of 7 s waiting for that lock among themselves, and the
+/// long frames' chains held 10.5 ms more of a request and 4.5 ms more of
+/// "woken, not running yet" than the others'.
+///
+/// On e1251c31 (2026-12-01), in the swings, 16 workers at priority -1 against
+/// 4 at 0, two runs of each: 31.2 and 25.9 % of the frames over 60 ms against
+/// 19.5 and 21.3 %, the slowest hundredth 7.3 and 7.9 against 9.0 and 8.7
+/// frames a second. With the presents shown at an even pace as well (pull
+/// request 4635; two runs against four): 4.7 and 3.6 % against 2.0 to 2.6 %,
+/// the slowest hundredth 9.6 and 9.5 against 10.3 to 11.4 frames a second,
+/// 42.6 against 40.8 ms a frame in the mean. The frame rate with the camera
+/// still was the same.
+///
+/// What it costs: less comes through while the camera turns, 6.7 against
+/// 9.8 MB of textures made ready for the card a frame in the mean of those
+/// runs, so what comes into view takes that much longer to sharpen. With 2
+/// workers it was 1.8 MB; with 8 the frames were as with 4.
+fn shared_workers(processors: usize) -> usize {
+    (processors / 4).clamp(2, 8)
 }
 
 /// A worker: runs the next read of the most deserving queue.
@@ -3010,6 +3052,16 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn workers_that_share_the_frames_processors_are_a_quarter_of_them() {
+        // 8 cores of 2 threads: 4. Never fewer than 2, never more than 8.
+        assert_eq!(shared_workers(16), 4);
+        assert_eq!(shared_workers(12), 3);
+        assert_eq!(shared_workers(4), 2);
+        assert_eq!(shared_workers(1), 2);
+        assert_eq!(shared_workers(64), 8);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.

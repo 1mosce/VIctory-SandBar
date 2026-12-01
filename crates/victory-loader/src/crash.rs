@@ -800,9 +800,13 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// thread may have grown or left (sampling live threads read reserved stack
 /// pages and faulted, run perfil-barco 28/11). Registers that point into the
 /// copied range are moved into the copy; a frame register that points
-/// elsewhere ends the walk.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+/// elsewhere ends the walk. At most `max` frames are pushed: the sampling
+/// profiler (`sampler`) keeps more of a stack than a dump does. (Both are
+/// diagnostics only, so a plain build has no caller; the sampler's tests
+/// build it without the feature too.)
+#[cfg(any(test, feature = "diagnostics"))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>, max: usize) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
     frames.push(context.Rip);
@@ -819,7 +823,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     };
     context.Rsp = buf_lo as u64;
     move_all(context);
-    while frames.len() < MAX_FRAMES {
+    while frames.len() < max {
         let rsp = context.Rsp as usize;
         if rsp < buf_lo || rsp + 8 > buf_hi {
             break;

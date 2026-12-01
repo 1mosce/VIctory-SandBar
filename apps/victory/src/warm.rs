@@ -377,11 +377,11 @@ fn fill_library(
         }
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
-    std::thread::scope(|s| {
+    std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
             let (count, stored, pending, flush) = (&count, &stored, &pending, &flush);
-            s.spawn(move || {
+            spawn_library_worker(s, t, move || {
                 let mut last = None;
                 known::make(dir, &these, |n, came| match came {
                     None => last = Some(n),
@@ -399,9 +399,10 @@ fn fill_library(
                         }
                     }
                 });
-            });
+            })?;
         }
-    });
+        Ok(())
+    })?;
     flush();
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
@@ -415,6 +416,27 @@ fn fill_library(
 fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
     let requested = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
     requested.max(1).min(pipelines)
+}
+
+/// Name of a thread building pipelines into the host library: matches
+/// `victory_gpu::compilemem`'s `victory-pipelines-*` worker prefix so offline
+/// `warm`/`preload` threads serialize patiently under the soft physical-memory
+/// floor instead of timing out after 1 s with `E_OUTOFMEMORY` (`0x8007000E`)
+/// and leaving pipelines out of `host-pipelines.bin`.
+fn library_worker_name(index: usize) -> String {
+    format!("victory-pipelines-warm-{index}")
+}
+
+fn spawn_library_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    index: usize,
+    work: impl FnOnce() + Send + 'scope,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(library_worker_name(index))
+        .spawn_scoped(scope, work)
+        .with_context(|| format!("spawning pipeline library worker {index}"))?;
+    Ok(())
 }
 
 /// `victory preload`'s last step: the pipelines a run makes while it loads
@@ -447,11 +469,11 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    std::thread::scope(|s| {
+    std::thread::scope(|s| -> Result<()> {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
             let (count, made, total, dir) = (&count, &made, all.len(), &dir);
-            s.spawn(move || {
+            spawn_library_worker(s, t, move || {
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
@@ -460,9 +482,10 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }
                 });
-            });
+            })?;
         }
-    });
+        Ok(())
+    })?;
     known::keep_library();
     println!(
         "{} of {} in the pipeline library in {:.0} s",
@@ -583,6 +606,26 @@ mod tests {
         assert_eq!(library_workers(Some(64), 3), 3);
         assert_eq!(library_workers(Some(2), 9), 2);
         assert_eq!(library_workers(Some(0), 1), 1);
+    }
+
+    #[test]
+    fn library_workers_use_the_pipeline_worker_thread_name_prefix() {
+        assert_eq!(library_worker_name(0), "victory-pipelines-warm-0");
+        assert!(library_worker_name(7).starts_with("victory-pipelines-"));
+        let seen = Mutex::new(Vec::new());
+        std::thread::scope(|s| -> Result<()> {
+            for t in 0..2 {
+                let seen = &seen;
+                spawn_library_worker(s, t, move || {
+                    lock(seen).push(std::thread::current().name().unwrap_or_default().to_owned());
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut names = seen.into_inner().unwrap();
+        names.sort();
+        assert_eq!(names, vec!["victory-pipelines-warm-0", "victory-pipelines-warm-1"]);
     }
 
     #[test]
