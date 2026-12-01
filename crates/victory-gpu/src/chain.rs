@@ -1,6 +1,6 @@
 //! Diagnostics: one `frame chain:` line per frame, the frame's way from the
 //! title's calls to the card and back to what the title is told, with times
-//! (`VICTORY_FRAME_CHAIN=0` turns it off; diagnostics builds only).
+//! (`VICTORY_FRAME_CHAIN=1`, diagnostics builds only; off by default in SandBar).
 //!
 //! Why it is there. On the 5600X and RTX 3060 (standing, about 56 ms a
 //! frame, 2026-11-30) nothing looked saturated by itself in the sampling
@@ -154,11 +154,11 @@ static FLIGHT_FRAMES: [(AtomicU64, AtomicU64); FLIGHTS] = [const { (AtomicU64::n
 /// in a landing are behind it.
 static LAST_LANDED_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the line is written (diagnostics builds; `VICTORY_FRAME_CHAIN=0`
-/// turns it off).
+/// Whether the line is written (diagnostics builds, with `VICTORY_FRAME_CHAIN=1`:
+/// upstream has it on by default there, SandBar's new diagnostics are asked for).
 #[cfg(windows)]
 pub(crate) fn on() -> bool {
-    cfg!(feature = "diagnostics") && crate::toggled!("VICTORY_FRAME_CHAIN")
+    cfg!(feature = "diagnostics") && crate::asked_for!("VICTORY_FRAME_CHAIN")
 }
 #[cfg(not(windows))]
 pub(crate) fn on() -> bool {
