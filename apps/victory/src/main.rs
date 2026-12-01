@@ -592,6 +592,9 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // The memory model's defaults (`VICTORY_MEMORY_MODEL`): before any
+    // switch is read and any thread started.
+    victory_hle::memory_model::apply();
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -634,6 +637,7 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
+            victory_hle::memory_model::say();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
@@ -661,6 +665,7 @@ fn main() -> Result<()> {
         }
     }
     victory_core::logging::init("info");
+    victory_hle::memory_model::say();
     match cli.command {
         Command::Inspect {
             file,
