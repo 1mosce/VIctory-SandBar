@@ -1771,6 +1771,13 @@ impl Menu {
             .or_else(|| (own == Some(&self.values[i])).then_some(listed.len()))
             .map_or(-1, |x| x as isize);
         let mut next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
+        // PRESETS does not go round: one press left from CUSTOM was MAX (4K, hardware ray
+        // tracing), applied at once and shown as CUSTOM again after the next row changed; a
+        // start with it stopped before the menu could be opened (2026-12-01). It stops at
+        // its ends.
+        if item.var == PRESET && now >= 0 && !(0..n).contains(&(now + step)) {
+            return;
+        }
         // No DLAA on Series S (`S_MODES`): the DLSS line goes past it.
         if item.var == DLSS && listed.get(next as usize).is_some_and(|(v, _)| *v == "dlaa") && self.value(CONSOLE) == "series-s" {
             next = (next + step.signum()).rem_euclid(n);
@@ -1787,6 +1794,10 @@ impl Menu {
         self.match_series_s(item.var);
         if item.var == PRESET {
             self.apply_preset();
+            // Said, so a preset never changes the picture rows unseen.
+            if self.value(PRESET) != "custom" {
+                "PRESET APPLIED: RESOLUTION, RAY TRACING, DLSS AND TEXTURES SET BY IT".clone_into(&mut self.note);
+            }
         } else if PRESET_ROWS.contains(&item.var)
             && let Some(p) = ITEMS.iter().position(|i| i.var == PRESET)
         {
@@ -3309,7 +3320,17 @@ mod tests {
         menu.change(preset, 1);
         assert_eq!(menu.values[preset], "ultra");
         assert_eq!((menu.values[console].as_str(), menu.values[s].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-s", "540", "performance", "off"));
+        // PRESETS stops at its ends: left from CUSTOM is not MAX (it was, and one stray
+        // press set 4K with hardware ray tracing).
         menu.change(preset, -2);
+        assert_eq!(menu.values[preset], "ultra");
+        menu.change(preset, -1);
+        assert_eq!(menu.values[preset], "custom");
+        menu.change(preset, -1);
+        assert_eq!(menu.values[preset], "custom");
+        menu.change(preset, 6);
+        assert_eq!(menu.values[preset], "max");
+        menu.change(preset, 1);
         assert_eq!(menu.values[preset], "max");
         assert_eq!((menu.values[console].as_str(), menu.values[x].as_str(), menu.values[dlss].as_str(), menu.values[rt].as_str()), ("series-x", "4k", "dlaa", "hardware"));
         // every preset names only rows of the menu, and each of its values is listed there
@@ -3374,13 +3395,15 @@ mod tests {
     fn values_cycle_both_ways() {
         let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), launched: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, failed_at: None, imports: Vec::new(), import_at: 0, picking: false, binds: None, backbuffer: (0, 0), last_cursor: None };
         menu.started = menu.values.clone();
-        let n = ITEMS[0].values.len();
+        // (Not PRESETS, the row at 0: that one stops at its ends.)
+        let row = ITEMS.iter().position(|i| i.var == "VICTORY_PANEL_SEE").expect("in the menu");
+        let n = ITEMS[row].values.len();
         for _ in 0..n {
-            menu.change(0, 1);
+            menu.change(row, 1);
         }
-        assert_eq!(menu.values[0], ITEMS[0].values[0].0);
-        menu.change(0, -1);
-        assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+        assert_eq!(menu.values[row], ITEMS[row].values[0].0);
+        menu.change(row, -1);
+        assert_eq!(menu.values[row], ITEMS[row].values[n - 1].0);
     }
 
     #[test]

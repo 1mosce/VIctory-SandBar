@@ -624,6 +624,35 @@ const ULTRA_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_MB", "6144"), ("VI
 /// ... and the passes it leaves out: face relocation and heat haze (as the default does).
 const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
 
+/// The saved choices a safe start leaves out ([`safe_start`]).
+const SAFE_START_LEAVES_OUT: &[&str] = &[
+    "VICTORY_MENU_RES",
+    "VICTORY_MENU_RT",
+    "VICTORY_MENU_PRESET",
+    "VICTORY_MENU_ULTRA",
+    "VICTORY_MENU_FRAMEGEN",
+    "VICTORY_HW_RT",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_PAINTED_EVERY",
+    "VICTORY_VRAM_BUDGET_MB",
+    "VICTORY_TEXTURE_QUALITY",
+    "VICTORY_FULLSCREEN",
+];
+
+/// Whether a Shift key is held as the program starts.
+fn safe_start() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // SAFETY: reads the key's state; no pointers.
+        (unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// The lines `NAME=value` of the menu's file.
 fn parse_menu(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -1573,7 +1602,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // Safe start: Shift held while starting leaves the saved picture choices out of this
+    // start (the file is not changed), so a choice the PC cannot run (4K with hardware
+    // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
+    if safe_start() {
+        menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
+        println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
+    }
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
