@@ -5188,18 +5188,19 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
+    /// is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing structures
+    /// nearly every ray the screen-space march does not resolve reaches it, and it gives each the
+    /// sky's light: on floors seen at a grazing angle, a white grain the title's denoiser cannot
+    /// smooth (play session 2026-11-27, the house's parquet). Left out, those rays keep what the
+    /// screen-space passes found. The transparent layer's runs: left out too, glass reflections
+    /// formed in squares and slow shapes (RTX 5060 Ti, 2026-12-01). Water's are kept: without
+    /// them its reflections hold earlier frames' bytes.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7005,7 +7006,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
