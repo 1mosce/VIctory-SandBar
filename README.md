@@ -173,10 +173,12 @@ one made the difference.
 
 ## Quick start: how to run it
 
-**There are no VIctory-SandBar releases yet.** To play it, build it (below),
-then:
+**Download** the latest release from
+[the releases page](https://github.com/SandBar-developer/VIctory-SandBar/releases)
+(a zip with `victory.exe`; no game files are included), or build it yourself
+(below). Then:
 
-1. Put `target\release\victory.exe` into the folder of **your own dump** of
+1. Put `victory.exe` (from the zip, or `target\release\victory.exe`) into the folder of **your own dump** of
    the title's Xbox Series build v1.0.2.1, next to `game_scarlett_master.exe`
    (or start it from anywhere with
    `victory.exe play "D:\Games\MyDump\game_scarlett_master.exe"`).
