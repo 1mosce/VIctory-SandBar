@@ -193,6 +193,28 @@ Then start `victory.exe` from a new window. Settings, saves, caches, logs and
 downloads go to that folder instead of `%LOCALAPPDATA%\victory`. To keep what
 you have, move that folder's contents there first.
 
+## Known problems
+
+- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
+  menu's RAY TRACING, turns it on: slow and with a broken picture on this
+  base). An estimate stands in for indirect light and reflections.
+- **Frame generation needs room in the card's memory.** The layer fills the
+  card with textures up to its budget; with frame generation on from the start
+  the launcher holds a fifth of the budget back (a little less while it is only
+  ready), so a few more textures can come late. On a 10 GB card with the
+  memory model, room is tighter still.
+- **Frames are only generated while the game's window has the focus**, and
+  about a second passes after a change before they come.
+- **The first run of every new build stutters** while the driver compiles
+  pipelines (the launcher's `-Preload`, or F1, TOOLS, PRELOAD SHADERS, makes
+  them ahead).
+- "SAVE AND RESTART NOW" can leave the old game's process behind without a
+  window; it goes when the PC restarts.
+- What foxhound lists as wrong (the heat-haze pass left out, hitches in
+  cutscenes) applies here too.
+- Some faces still load gray at times (likely video memory pressure on a 10 GB
+  card; see [memory.md](memory.md#known-limits-and-open-work)).
+
 ## Lines in the log that are normal
 
 - `HTTP connection blocked destination=submit.backtrace.io:443`: the game's

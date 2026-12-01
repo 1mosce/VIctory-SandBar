@@ -426,3 +426,24 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+## What VIctory-SandBar carries from earlier VIctory forks
+
+Most of what you see in play was built by earlier VIctory forks, by running
+and comparing many of them on NVIDIA cards and carrying over what worked. The
+base of that work since 2026-11-26 is
+[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)
+(`02fc18a`); its measurements are on this page.
+Among what it brings:
+
+- the Series X profile at a native 2560x1440, and the Series S profile;
+- DLSS upscaling and DLSS frame generation (2x to 6x) through NVIDIA
+  Streamline, AMD FSR 3 frame generation for RTX 20 and 30 cards, all loaded at
+  run time;
+- the F1 settings menu and the F3 stats panel in every build;
+- draws no longer dropped on NVIDIA's smaller view heap; menus, loading
+  screens and subtitles on Series S; faces that move; no black blobs from bad
+  shader values; open water without dark blocks;
+- memory compares on the card, and an estimate of indirect light and
+  reflections in place of the title's ray tracing;
+- one-step launchers and fetchers for NVIDIA's, AMD's and Microsoft's files.

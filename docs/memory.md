@@ -376,13 +376,43 @@ The layer no longer holds the title back: what each present waits on is
 mostly the title's own threads, and the rest of the frame rests on the
 layer's submitting thread and on the card.
 
+**What limits it now.** The title runs a frame ahead of the card: it builds the
+next frame while the card draws this one. So a frame takes as long as the
+**slower** of the two, the title's own CPU work or the card's work, and which one
+that is depends on your CPU and graphics card. On the PC above the card is busy
+about 87% of the time, so it is close to being the limit, with the title's own
+game code (about 28 ms a frame on a Ryzen 9 7900X3D) right behind. A faster
+card should help until the CPU side is the limit; a card with more video memory
+should help most on the Series X profile, which fills a 10 GB card. **This needs
+more testing on other graphics cards**: please report your card, its video
+memory, the profile and the frame rate.
+
+**Series X profile.** It gets its own sizes (its write-combined GPU pool is
+2199 MiB, which the pool mirror takes; the 185 MiB reservation is the same on
+both). Measured once on the same PC, release build, with the current defaults:
+about 10-13 fps at 1920x1080 without DLSS, and **about 21 fps with DLSS
+Performance to 2560x1440** (the card about 87% busy, video memory full at 9.6 of
+10 GB with textures waiting for room). It ran without problems in three short
+runs; card pools on it hung a PC once in early testing, before the fixes the
+model has now, so treat it as lightly tested.
+
+**Resizable BAR placement may be unstable.** Card pools put part of the game's
+memory in the card's memory through resizable BAR, at the address the game
+expects; that is new and has been tried on one card and driver. Card pools need
+resizable BAR on. If they cannot be made (resizable BAR off, or the placement
+fails), the game goes on without them, a little slower, and **a message box says
+what failed**: press Ctrl+C in it to copy the text, then Yes to open the report
+form and paste it there with your log. `VICTORY_CARD_POOLS_POPUP=0` keeps the
+message in the log only.
+
 ## Known limits and open work
 
-- **Tested only with the Series S profile.** The Series X profile gets its own
+- **Measured mostly with the Series S profile.** The Series X profile gets its own
   sizes: `victory play` gives the pool mirror the Series X pool's 2199 MiB
   (Series S: 1277); the 185 MiB reservation card pools split is the same size
-  on both. It has not been measured with the memory model yet: card pools on it
-  hung a PC once in early testing, before the fixes the model has now.
+  on both. It has been measured only once with the memory model (see "Series X
+  profile" above): card pools on it hung a PC once in early testing, before the
+  fixes the model has now.
 - **Resizable BAR is required for card pools.** Without it they are not made
   and the reservation falls back to how it was made before; that fallback is
   untested.
