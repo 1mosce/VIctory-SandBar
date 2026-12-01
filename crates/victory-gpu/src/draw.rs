@@ -3537,6 +3537,12 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        // `VICTORY_KEEP_SHOWN=3`: texture slots written since the frame's
+        // pass get theirs now, before this draw reads them
+        // (`HostHeap::hurry_pass`).
+        if let Some(_pass) = host.hurry_pass(crate::frame::current()) {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
@@ -3576,7 +3582,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
+        let pass = host.texture_pass_guard();
         let _ = self.heap_textures(list, heap, host, None);
+        drop(pass);
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
