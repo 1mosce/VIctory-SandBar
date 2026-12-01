@@ -147,6 +147,36 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
     ("VICTORY_CARD_CPU_FILE", "1"),
+    // This fork's memory model, spelled out (experimental, being fixed).
+    // VICTORY_MEMORY_MODEL=optimistic sets the first four at the start of
+    // `main`, but a `play` start then clears every VICTORY_ variable and puts
+    // these settings in, so they never ran in a `play` start before
+    // 2026-12-01. Together with the rest here they broke the graphics then
+    // (the heaps' sweep 0.6 s a frame, the card 1.9 s): fixed one at a time.
+    // The title's write-combined 185 MiB front in the card's memory, its
+    // CPU's stores the upload (crate victory-gpu, cardpool.rs):
+    ("VICTORY_CARD_POOLS", "185:38:47"),
+    // The title's stores into its descriptor heap hooked, so the heap's sync
+    // reads only the records written (with the heap in the card pools' lead,
+    // reading it whole cost 35 ms a frame, 1.3 with the hooks), and the
+    // write watch learns the 4 KiB parts written (heap_hooks.rs):
+    ("VICTORY_HEAP_HOOKS", "1"),
+    // Constant buffers out of those pools copied by the card:
+    ("VICTORY_CARD_FILLS", "1"),
+    // The 16 GiB arena refreshed as its writers tell, not guarded or watched:
+    ("VICTORY_ARENA_UPLOAD", "1"),
+    // Cached GPU memory the title reads back written by the card in place:
+    ("VICTORY_LAND_IN_PLACE", "2"),
+    // The title's 1277 MiB pool mirrored on the card: one sweep and upload a
+    // submission, shader writes landed by a compare on the card
+    // (arena/mirror.rs). Some faces still load gray with it.
+    ("VICTORY_POOL_MIRROR", "1277"),
+    // No guards outside the heaps of descriptors: the title's threads do not
+    // wait on the write watch (watch.rs, `no_guards`).
+    ("VICTORY_NO_GUARDS", "1"),
+    // The heap pass waited for at submission, not at the title's list close.
+    // Not with VICTORY_SUBMIT_SPLIT: the two together glitched (2026-12-01).
+    ("VICTORY_COMING_AT_SUBMIT", "1"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
