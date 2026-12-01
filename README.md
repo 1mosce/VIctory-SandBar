@@ -41,8 +41,9 @@ a zip with `victory.exe` and the rig launcher `Play-MyRig.cmd`. No game files.
 - Windows 10 or 11, a CPU with AVX2, 32 GB of RAM or more, an SSD.
 - An NVIDIA GeForce RTX card (RTX 20 or later: shader model 6.6 and mesh
   shaders) with a recent driver. GTX 10 and 16 cards do not work.
-- Resizable BAR on, for the card pools. Without it the game still runs,
-  a little slower.
+- Resizable BAR on and a recent Windows 11 (24H2 or newer), for the card
+  pools: Windows 10 has no GPU upload heaps. Without them the game still
+  runs, a little slower.
 - Frame generation: DLSS on RTX 40 and 50, FSR 3 (2x) on RTX 20 and 30
   ([docs/dlss.md](docs/dlss.md#frame-generation-what-your-card-supports)).
 - The Series X profile fills a 10 GB card; on 8 GB, use Series S.
