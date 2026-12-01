@@ -94,6 +94,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether the program emitted a loop-cap `abort_block` exit.
+    #[cfg(test)]
+    pub has_abort: bool,
     /// Group barriers emitted (a wait for every thread of the group).
     #[cfg(test)]
     pub group_barriers: u32,
@@ -475,6 +478,14 @@ struct Lower<'a> {
     /// Texture handles the image instruction being lowered read, marked
     /// after it.
     pending_marks: Vec<V>,
+    /// Wave-uniform (`!per_lane`) heap slot indices queued for the current IR
+    /// block, flushed together under one `waveIsFirstLane` guard so back-to-back
+    /// texture fetches stay unsplit.
+    block_marks: Vec<V>,
+    /// Whether this pixel shader emitted a real pixel discard (`pixel_mask`,
+    /// conditional done export, or `LaneExit::End` without a done export),
+    /// distinct from `abort_block`'s loop-cap safety exit.
+    emitted_real_discard: bool,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1783,6 +1794,8 @@ impl<'a> Lower<'a> {
             heap_indices: HashMap::new(),
             marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
+            block_marks: Vec::new(),
+            emitted_real_discard: false,
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2656,6 +2669,7 @@ impl<'a> Lower<'a> {
                     self.mode16 = round16::after(&p.blocks[b].insts[i], self.mode16);
                 }
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    self.flush_block_marks();
                     for j in i + 1..end {
                         let inst = &p.blocks[b].insts[j];
                         if whole_wave_side_effect(inst) {
@@ -2671,6 +2685,7 @@ impl<'a> Lower<'a> {
                 }
                 i += 1;
             }
+            self.flush_block_marks();
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
@@ -2705,6 +2720,34 @@ impl<'a> Lower<'a> {
             MEET_LDS_READS.store(self.lds_reads, std::sync::atomic::Ordering::Relaxed);
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
         }
+        // Adding `SLOT_SAMPLED` gives an otherwise UAV-free pixel shader a UAV,
+        // which causes D3D12/NVIDIA hardware to disable automatic early-Z and
+        // shade occluded pixels in full. Restore `EARLY_DEPTH_STENCIL` when
+        // `SLOT_SAMPLED` is the shader's only UAV, the console itself chose an
+        // early-Z order (`Z_ORDER` 1 = EARLY_Z_THEN_LATE_Z, 3 = EARLY_Z_THEN_RE_Z,
+        // or `DEPTH_BEFORE_SHADER`), and the shader neither discards, asks for
+        // kill/coverage/no-op/ROV execution, nor exports depth, stencil, or coverage.
+        // `DB_SHADER_CONTROL`: KILL_ENABLE (6), COVERAGE_TO_MASK_ENABLE (7),
+        // EXEC_ON_HIER_FAIL (9), EXEC_ON_NOOP (10), CONSERVATIVE_Z_EXPORT (13..14),
+        // PRIMITIVE_ORDERED_PIXEL_SHADER (15).
+        const DB_SHADER_CONTROL_NO_EARLY_Z: u32 =
+            (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10) | (3 << 13) | (1 << 15);
+        if self.s.pixel
+            && self.s.flags & (flags::EARLY_DEPTH_STENCIL | flags::ROVS) == 0
+            && !self.writes_uavs
+            && !self.s.has_heap_uav
+            && !self.emitted_real_discard
+            && self.s.root_uavs.len() == 1
+            && self.s.root_uavs[0].0 == super::shader::SLOT_SAMPLED
+            && let StageIo::Ps { db_shader_control, .. } = &self.x.native.io
+            && (matches!((*db_shader_control >> 4) & 3, 1 | 3)
+                || (*db_shader_control & super::DEPTH_BEFORE_SHADER) != 0)
+            && *db_shader_control & DB_SHADER_CONTROL_NO_EARLY_Z == 0
+            && super::early_depth_of(*db_shader_control | super::DEPTH_BEFORE_SHADER, &self.s.outputs, true)
+                == super::EarlyDepth::Given
+        {
+            self.s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         super::mesh_link::apply(&mut self.s);
         Ok(Lowered {
             wave_size,
@@ -2718,6 +2761,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            has_abort: self.abort.is_some(),
             #[cfg(test)]
             group_barriers: self.group_barriers,
             #[cfg(test)]
@@ -2960,6 +3005,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let kill = self.s.m.cmp(entry, pred::EQ, bit, zero);
         self.s.op(entry, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+        self.emitted_real_discard = true;
         Ok(())
     }
 
@@ -6842,6 +6888,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.flush_block_marks();
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -6899,7 +6946,12 @@ impl<'a> Lower<'a> {
                 done
             }
             Fields::Buffer { .. } => self.buffer(inst, b, i),
-            Fields::Exp { .. } => self.export(b, i),
+            Fields::Exp { .. } => {
+                if self.s.pixel {
+                    self.flush_block_marks();
+                }
+                self.export(b, i)
+            }
             Fields::Ds { .. } => self.ds(inst, b, i),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
@@ -8675,14 +8727,14 @@ impl<'a> Lower<'a> {
     }
 
     /// With [`sampled_marks_on`]: sets the bit of the heap slot that texture
-    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. For
-    /// wave-uniform handles (`!per_lane`, the vast majority of texture
-    /// samples), only the first active lane in the wave runs (`WaveIsFirstLane`),
-    /// cutting shader ALU and L1/L2 traffic by 32x. The dword is read first,
-    /// and the atomic OR runs only for a bit not set yet. Skips emitting a
-    /// duplicate mark when a dominating IR block already marked the same slot.
+    /// handle `h` was picked from in [`super::shader::SLOT_SAMPLED`]. Wave-uniform
+    /// handles (`!per_lane`, the vast majority of texture samples) are batched per
+    /// IR block and emitted under a single `WaveIsFirstLane` guard
+    /// ([`Self::flush_block_marks`]) so back-to-back texture fetches stay unsplit.
+    /// Per-lane handles (`per_lane`) emit directly without adding `WAVE_OPS`.
+    /// Skips emitting a duplicate mark when a dominating IR block already marked
+    /// the same slot.
     fn mark_sampled(&mut self, h: V) {
-        use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
         let Some(&(index, per_lane, key)) = self.heap_indices.get(&h) else {
             return;
         };
@@ -8710,13 +8762,34 @@ impl<'a> Lower<'a> {
                 .or_default()
                 .push(cur_ir);
         }
-        let wave_at = if !per_lane {
-            let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
-            self.s.flags |= flags::WAVE_OPS;
-            Some(self.begin_guarded(Some(first)))
-        } else {
-            None
-        };
+        if !per_lane {
+            if !self.block_marks.contains(&index) {
+                self.block_marks.push(index);
+            }
+            return;
+        }
+        self.emit_sampled_mark(index);
+    }
+
+    /// Emits all wave-uniform (`!per_lane`) sampled-slot marks queued in the
+    /// current IR block under a single `WaveIsFirstLane` guard.
+    fn flush_block_marks(&mut self) {
+        if self.block_marks.is_empty() {
+            return;
+        }
+        let indices = std::mem::take(&mut self.block_marks);
+        let first = self.s.op(self.cur, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
+        let wave_at = self.begin_guarded(Some(first));
+        for index in indices {
+            self.emit_sampled_mark(index);
+        }
+        self.end_guarded(wave_at, &[]);
+    }
+
+    /// Reads the `SLOT_SAMPLED` word for `index` and atomically sets its bit if clear.
+    fn emit_sampled_mark(&mut self, index: V) {
+        use super::shader::{SAMPLED_MARKS, SLOT_SAMPLED};
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let marks = self.s.root_uav_handle(SLOT_SAMPLED);
         let c = self.cur;
@@ -8741,9 +8814,6 @@ impl<'a> Lower<'a> {
         self.s
             .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, byte, iu, iu, bit]);
         self.end_guarded(at, &[]);
-        if let Some(wave_at) = wave_at {
-            self.end_guarded(wave_at, &[]);
-        }
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -14176,6 +14246,7 @@ impl<'a> Lower<'a> {
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.emitted_real_discard = true;
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -14599,6 +14670,7 @@ impl<'a> Lower<'a> {
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.emitted_real_discard = true;
                 }
                 // (a lane leaving takes its half's count of lanes in the program down)
                 let here = self.cur;
