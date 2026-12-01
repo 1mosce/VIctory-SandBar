@@ -6207,6 +6207,18 @@ impl Shadow {
         let _ = pipeline;
         if self.place.is_some() {
             list.note_batch_write(address, len);
+            // `VICTORY_LAND_IN_PLACE`: declared as `gpu_writes` declares a
+            // write in place, so that with flights in the air a CPU step of
+            // a later submission that reads these title bytes waits for the
+            // flight instead of reading ahead of the card's writes. Nothing
+            // is snapshotted or landed for it (`writing`, the landing skip).
+            if crate::inplace::land_level() > 0 {
+                let len = len.min(self.left(address));
+                if len != 0 {
+                    self.written.store(true, Ordering::Relaxed);
+                    list.defer_gpu_write(self, address as usize, len as usize);
+                }
+            }
             return;
         }
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
@@ -9139,6 +9151,16 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             entry.shadow = Some(shadow);
             return BufferHit::Found(entry.shadow.clone());
         }
+        // Memory the GPU writes and the title's CPU reads back
+        // (`VICTORY_LAND_IN_PLACE`, `crate::inplace::place_landing`): in
+        // place, big or not, so that what shaders write needs no landing.
+        // The card's copy of a big one would be landed like any other.
+        if let Some(placed) = crate::inplace::place_landing(key.0, len, false) {
+            let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
+            remember_placed(&shadow);
+            entry.shadow = Some(shadow);
+            return BufferHit::Found(entry.shadow.clone());
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             let shadow = Arc::new(Shadow::placed(placed, key.0, len, false));
             remember_placed(&shadow);
@@ -9726,7 +9748,11 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // (Memory the GPU writes and the CPU reads back first, `VICTORY_LAND_IN_PLACE`.)
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| crate::inplace::place_landing(start, len, true))
+        .or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         remember_placed(&shadow);
         return Some(shadow);

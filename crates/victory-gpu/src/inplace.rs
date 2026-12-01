@@ -248,12 +248,13 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level >= 3 || level < if window { 1 } else { 2 } {
         return None;
     }
-    place_private(start, len, window)
+    place_private(start, len, window).ok()
 }
 
-/// Private title memory in place, if it can be opened; `None` leaves the caller to make a copy.
-/// No switch here: the callers that ask it have done that ([`place_for`], [`place_fallback`]).
-fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
+/// Private title memory in place, if it can be opened; `Err` (why not) leaves the caller to make
+/// a copy. No switch here: the callers that ask it have done that ([`place_for`],
+/// [`place_fallback`], [`place_landing`]).
+fn place_private(start: u64, len: u64, window: bool) -> Result<Placed, crate::residency::NoDirect> {
     // What the backing is, without opening anything. Only private memory is opened by this
     // stage; view memory is turned down here (a later stage opens a view of a section run) and
     // costs nothing to classify: the view registry already knows.
@@ -271,7 +272,7 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
                     "title memory is a view of a section run: not opened by this stage"
                 );
             }
-            return None;
+            return Err(crate::residency::NoDirect::NotOpenable);
         }
         Openability::Refused(why) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -279,38 +280,38 @@ fn place_private(start: u64, len: u64, window: bool) -> Option<Placed> {
             if STATS[4].load(Ordering::Relaxed) <= 8 {
                 tracing::debug!(start = format_args!("{start:#x}"), len, ?why, "title memory cannot be opened: a copy instead");
             }
-            return None;
+            return Err(crate::residency::NoDirect::NotOpenable);
         }
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         crate::residency::direct_refused(len, crate::residency::NoDirect::Cap);
-        return None;
+        return Err(crate::residency::NoDirect::Cap);
     }
     let Some(host) = crate::host::host() else {
         crate::residency::direct_refused(len, crate::residency::NoDirect::HostUnavailable);
-        return None;
+        return Err(crate::residency::NoDirect::HostUnavailable);
     };
     if !part_opening(&host.device) {
         crate::residency::direct_refused(len, crate::residency::NoDirect::HostUnavailable);
-        return None;
+        return Err(crate::residency::NoDirect::HostUnavailable);
     }
     match place_part(&host.device, start, len) {
         Ok(placed) => {
             counted(window, len);
-            Some(placed)
+            Ok(placed)
         }
         Err(None) => {
             STATS[4].fetch_add(1, Ordering::Relaxed);
             crate::residency::direct_refused(len, crate::residency::NoDirect::NotOpenable);
-            None
+            Err(crate::residency::NoDirect::NotOpenable)
         }
         Err(Some(e)) => {
             crate::residency::direct_refused(len, crate::residency::NoDirect::HostRefused);
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
             }
-            None
+            Err(crate::residency::NoDirect::HostRefused)
         }
     }
 }
@@ -415,28 +416,28 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
 
 /// [`place_fallback`]'s view-memory path, without the switch: our own view
 /// of the aligned run of the section that holds `[start, start + len)`, a heap on it and a buffer
-/// placed over it, with the in-place byte cap and the refusals counted.
-fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
+/// placed over it, with the in-place byte cap and the refusals counted; `Err` is why not.
+fn place_view_checked(start: u64, len: u64, window: bool) -> Result<Placed, crate::residency::NoDirect> {
     use crate::residency::NoDirect;
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + bytes > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         crate::residency::direct_refused(bytes, NoDirect::Cap);
-        return None;
+        return Err(NoDirect::Cap);
     }
     let Some(host) = crate::host::host() else {
         crate::residency::direct_refused(bytes, NoDirect::HostUnavailable);
-        return None;
+        return Err(NoDirect::HostUnavailable);
     };
     if !part_opening(&host.device) {
         crate::residency::direct_refused(bytes, NoDirect::HostUnavailable);
-        return None;
+        return Err(NoDirect::HostUnavailable);
     }
     match place_view_part(&host.device, start, len) {
         Ok(placed) => {
             counted(window, len);
-            Some(placed)
+            Ok(placed)
         }
         Err((why, message)) => {
             let stat = if matches!(why, NoDirect::HostRefused) { 5 } else { 4 };
@@ -445,7 +446,7 @@ fn place_view_checked(start: u64, len: u64, window: bool) -> Option<Placed> {
                 tracing::warn!(start = format_args!("{start:#x}"), len, window, %message, "title memory not in place: a copy instead");
             }
             crate::residency::direct_refused(len, why);
-            None
+            Err(why)
         }
     }
 }
@@ -468,13 +469,177 @@ fn fallback_paths(level: u8, view: u8, window: bool) -> (bool, bool) {
 /// off. Every refusal of an asked-for path is counted with its reason.
 pub(crate) fn place_fallback(start: u64, len: u64, window: bool) -> Option<Placed> {
     let (view, private) = fallback_paths(level(), view_on(), window);
-    if view && let Some(placed) = place_view_checked(start, len, window) {
+    if view && let Ok(placed) = place_view_checked(start, len, window) {
         return Some(placed);
     }
-    if private && let Some(placed) = place_private(start, len, window) {
+    if private && let Ok(placed) = place_private(start, len, window) {
         return Some(placed);
     }
     None
+}
+
+/// `VICTORY_LAND_IN_PLACE`: 0 (unset) off. 1: title buffers and windows over memory the GPU
+/// writes and the title's CPU reads back (cached GPU-writable memory: the console's protection
+/// with `PAGE_GRAPHICS_READWRITE` and without write-combining, `0x2004` and `0x22004`) are placed
+/// over the title's own private memory, opened as a host heap, instead of being copies. What
+/// shaders write then reaches title memory over the bus as they write it, and the landing (fetch,
+/// look through, merge, compare) has nothing to do for them. 2: view memory of the page pool
+/// too, through a view of ours of one run of its section ([`place_view_checked`]), where the
+/// section may be opened natively.
+///
+/// Why only that memory: a timeline of 2026-12-01 (RTX 3080, Series S, ~22 fps) had the landing
+/// on the path behind each present, ~6 ms a frame, for ~1.3 MB of changed bytes. Write-combined
+/// memory is not landed already (`VICTORY_WC_NO_BACK`), and GPU read-only memory is never
+/// written; what is left is this class. `VICTORY_INPLACE=1`, which placed all private memory,
+/// was slower: the GPU reads in-place memory over the bus, so placing memory the GPU only reads
+/// costs and gains nothing.
+///
+/// Ordering: the title reads results after its fence, and the fence is told passed only after
+/// the host's fence for that work completed (and, with the relay, after the flight landed): in
+/// place there is nothing to land, so the plain GPU fence orders the writes. Flights still
+/// declare what shaders write through these buffers ([`crate::shadow::Shadow::shader_writes`]),
+/// so a CPU step of a later submission that reads those bytes waits for the flight, as for a
+/// copy; the landing then skips them (counted).
+///
+/// shortcut: a copy of the same bytes made before (a window that straddles another class, a
+/// texture) is not told of what the GPU writes in place: write watching does not see the bus.
+/// While a heap stands the title cannot protect or free its pages (as for `VICTORY_INPLACE`).
+pub(crate) fn land_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_LAND_IN_PLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// [`land_level`]'s counters since the last frame-rate line: placed buffers and their bytes,
+/// placed windows and their bytes; asks over cached GPU-writable memory turned down because it
+/// is view memory and the level is 1, because it cannot be opened (not private memory committed
+/// whole and read-write, not one run of one natively importable section), over
+/// `VICTORY_INPLACE_MB`, refused by the host, no host or no `ID3D12Device13`; asks over memory of
+/// another class (left as before); declared bytes the landing skipped, and their ranges.
+static LAND: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+mod land_stat {
+    pub(super) const BUFFERS: usize = 0;
+    pub(super) const BUFFER_BYTES: usize = 1;
+    pub(super) const WINDOWS: usize = 2;
+    pub(super) const WINDOW_BYTES: usize = 3;
+    pub(super) const VIEW: usize = 4;
+    pub(super) const NOT_OPENABLE: usize = 5;
+    pub(super) const CAP: usize = 6;
+    pub(super) const HOST_REFUSED: usize = 7;
+    pub(super) const HOST_UNAVAILABLE: usize = 8;
+    pub(super) const OTHER_CLASS: usize = 9;
+    pub(super) const SKIPPED_BYTES: usize = 10;
+    pub(super) const SKIPPED_RANGES: usize = 11;
+    /// Asks over cached GPU-writable memory (the ones that may be placed).
+    pub(super) const ASKED: usize = 12;
+}
+
+/// Whether memory of these classes (as [`crate::shadow::class_pieces`] cuts it) is what
+/// [`land_level`] places: all of it cached and GPU-writable, coherent or not. Unknown memory
+/// (not the title's XMem memory, or protection never told) is left as it was.
+fn lands_in_place(classes: impl IntoIterator<Item = usize>) -> bool {
+    use crate::shadow::mem_class::{COHERENT, NONCOHERENT};
+    let mut any = false;
+    for class in classes {
+        if class != COHERENT && class != NONCOHERENT {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Title memory `[start, start + len)` in place for [`land_level`], if it is cached GPU-writable
+/// memory and can be opened; `None` leaves the caller to go on as before (every refusal of memory
+/// of that class is counted with its reason).
+pub(crate) fn place_landing(start: u64, len: u64, window: bool) -> Option<Placed> {
+    use crate::residency::NoDirect;
+    let level = land_level();
+    if level == 0 {
+        return None;
+    }
+    let count = |which: usize, n: u64| LAND[which].fetch_add(n, Ordering::Relaxed);
+    if !lands_in_place(crate::shadow::class_pieces(start, len.max(1)).into_iter().map(|(_, _, class)| class)) {
+        count(land_stat::OTHER_CLASS, 1);
+        return None;
+    }
+    count(land_stat::ASKED, 1);
+    let placed = match openability(start, len) {
+        Openability::Private => place_private(start, len, window),
+        Openability::View { .. } if level >= 2 => place_view_checked(start, len, window),
+        Openability::View { .. } => {
+            count(land_stat::VIEW, 1);
+            return None;
+        }
+        Openability::Refused(_) => Err(NoDirect::NotOpenable),
+    };
+    match placed {
+        Ok(placed) => {
+            if window {
+                count(land_stat::WINDOWS, 1);
+                count(land_stat::WINDOW_BYTES, len);
+            } else {
+                count(land_stat::BUFFERS, 1);
+                count(land_stat::BUFFER_BYTES, len);
+            }
+            Some(placed)
+        }
+        Err(why) => {
+            count(
+                match why {
+                    NoDirect::NotOpenable => land_stat::NOT_OPENABLE,
+                    NoDirect::Cap => land_stat::CAP,
+                    NoDirect::HostRefused => land_stat::HOST_REFUSED,
+                    NoDirect::HostUnavailable => land_stat::HOST_UNAVAILABLE,
+                },
+                1,
+            );
+            None
+        }
+    }
+}
+
+/// The landing left out `bytes` (in `ranges` ranges) that flights declared shaders write through
+/// buffers in place: the shaders wrote title memory itself.
+pub(crate) fn land_skipped(bytes: u64, ranges: u64) {
+    LAND[land_stat::SKIPPED_BYTES].fetch_add(bytes, Ordering::Relaxed);
+    LAND[land_stat::SKIPPED_RANGES].fetch_add(ranges, Ordering::Relaxed);
+}
+
+/// For the frame-rate line, while [`land_level`] is on: what was placed and turned down per
+/// frame, what the landing skipped, and what is in place now (all kinds, `VICTORY_INPLACE`'s and
+/// the page pool's too).
+pub(crate) fn land_log(frames: f64) {
+    if land_level() == 0 || frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = LAND.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let mb = |v: f64| v / (1 << 20) as f64;
+    use land_stat::*;
+    tracing::info!(
+        "title memory the GPU writes and the CPU reads back, in place (VICTORY_LAND_IN_PLACE={}), per frame: {:.1} buffers {:.2} MB \
+         and {:.1} windows {:.2} MB placed of {:.1} asks; turned down: {:.1} view memory (level 1), {:.1} not openable, {:.1} over \
+         VICTORY_INPLACE_MB, {:.1} refused by the host, {:.1} no host or no ID3D12Device13; {:.1} asks over other memory left as \
+         before; the landing skipped {:.2} MB in {:.1} ranges; in place now: {} buffers {} MB, {} windows {} MB",
+        land_level(),
+        s[BUFFERS],
+        mb(s[BUFFER_BYTES]),
+        s[WINDOWS],
+        mb(s[WINDOW_BYTES]),
+        s[ASKED],
+        s[VIEW],
+        s[NOT_OPENABLE],
+        s[CAP],
+        s[HOST_REFUSED],
+        s[HOST_UNAVAILABLE],
+        s[OTHER_CLASS],
+        mb(s[SKIPPED_BYTES]),
+        s[SKIPPED_RANGES],
+        STATS[2].load(Ordering::Relaxed),
+        STATS[3].load(Ordering::Relaxed) >> 20,
+        STATS[0].load(Ordering::Relaxed),
+        STATS[1].load(Ordering::Relaxed) >> 20,
+    );
 }
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
@@ -1864,6 +2029,33 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `VICTORY_LAND_IN_PLACE` places only memory that is all cached and GPU-writable (the
+    /// console's `0x2004` and `0x22004`): not write-combined memory, not memory the GPU only
+    /// reads, not memory of unknown protection, and not a range that is only partly such memory.
+    #[test]
+    fn landing_in_place_takes_cached_gpu_writable_memory_only() {
+        use crate::shadow::mem_class::{self, of_protection};
+        assert!(lands_in_place([of_protection(0x2004)]));
+        assert!(lands_in_place([of_protection(0x22004)]));
+        assert!(lands_in_place([of_protection(0x2004), of_protection(0x22004)]));
+        assert!(!lands_in_place([of_protection(0x2404)]));
+        assert!(!lands_in_place([of_protection(0x8404)]));
+        assert!(!lands_in_place([of_protection(0x1004)]));
+        assert!(!lands_in_place([of_protection(0x4)]));
+        assert!(!lands_in_place([mem_class::UNKNOWN]));
+        assert!(!lands_in_place([of_protection(0x22004), of_protection(0x2404)]));
+        assert!(!lands_in_place([]));
+        // The title's protection records, cut by class: a range in one 0x22004 allocation is
+        // taken, one that runs on into write-combined memory is not.
+        let at = 0x7ff3_0000_0000_usize;
+        crate::shadow::title_memory_protection(at, 1 << 20, 0x22004);
+        crate::shadow::title_memory_protection(at + (1 << 20), 1 << 20, 0x2404);
+        let classes = |a: usize, n: u64| crate::shadow::class_pieces(a as u64, n).into_iter().map(|(_, _, c)| c);
+        assert!(lands_in_place(classes(at, 64 << 10)));
+        assert!(!lands_in_place(classes(at + (1 << 20) - 4096, 8192)));
+        crate::shadow::protection_freed(at, 2 << 20);
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

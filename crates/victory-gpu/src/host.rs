@@ -1574,6 +1574,7 @@ fn say_separation_switches() {
         "VICTORY_INPLACE",
         "VICTORY_INPLACE_MB",
         "VICTORY_INPLACE_PROBE",
+        "VICTORY_LAND_IN_PLACE",
         "VICTORY_PORT_CONSTANTS",
         "VICTORY_MEMORY_CARD_MB",
         "VICTORY_MEMORY_REPORT",
@@ -7147,6 +7148,12 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
+        // In place (`VICTORY_LAND_IN_PLACE`) the shaders wrote title memory
+        // itself: nothing to look through or merge, only counted.
+        if shadow.in_place() && crate::inplace::land_level() > 0 {
+            crate::inplace::land_skipped(spans.iter().map(|&(from, to)| (to - from) as u64).sum(), spans.len() as u64);
+            continue;
+        }
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -7729,6 +7736,11 @@ fn hand_back(back: &[Declared]) {
             if shadow.carded() {
                 continue;
             }
+            // (In place, `VICTORY_LAND_IN_PLACE`: nothing to look through.)
+            if shadow.in_place() && crate::inplace::land_level() > 0 {
+                crate::inplace::land_skipped(declared.iter().map(|&(from, to)| (to - from) as u64).sum(), declared.len() as u64);
+                continue;
+            }
             let mut sorted = declared.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -7759,6 +7771,13 @@ fn hand_back(back: &[Declared]) {
     for (shadow, declared) in back {
         if shadow.carded() {
             // Done before (`Host::card_back`).
+            shadow.copy_back_done(declared);
+            continue;
+        }
+        // In place (`VICTORY_LAND_IN_PLACE`): the shaders wrote title memory
+        // itself, nothing to compare.
+        if shadow.in_place() && crate::inplace::land_level() > 0 {
+            crate::inplace::land_skipped(declared.iter().map(|&(from, to)| (to - from) as u64).sum(), declared.len() as u64);
             shadow.copy_back_done(declared);
             continue;
         }
