@@ -5677,9 +5677,16 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+            // Outputs past the cap even at the lane count (71 of the
+            // title's programs: 128 lanes, 65 to 71 scalars a vertex) keep
+            // the lane count: a lower one would drop the vertices of the
+            // lanes past it, which the title's meshlets use. Such a
+            // program is only a template: a pipeline takes it linked to
+            // its pixel program, without the outputs that one never reads
+            // (`mesh_link`), which fits.
+            // shortcut: with `VICTORY_MESH_LINK=0`, or for a pair that does
+            // not fit linked either, the template itself is what the host
+            // gets (drivers take it; the validator does not).
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
             if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");

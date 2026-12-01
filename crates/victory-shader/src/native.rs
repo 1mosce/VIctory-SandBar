@@ -1188,6 +1188,146 @@ mod tests {
         eprintln!("NV06_TRANSLATION_COMPOSITION_PASS");
     }
 
+    /// A signature row of 32-bit floats: name, index, system value,
+    /// register, mask, and the mask of what is read (inputs).
+    type SigRow = (&'static str, u32, u32, u32, u8, u8);
+
+    fn signature_part(rows: &[SigRow]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [rows.len() as u32, 8] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut names = Vec::new();
+        for &(name, index, system, register, mask, rw) in rows {
+            let name_at = (8 + 32 * rows.len() + names.len()) as u32;
+            for v in [0, name_at, index, system, 3, register] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&[mask, rw, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        out.extend_from_slice(&names);
+        out
+    }
+
+    /// A title container with one mesh program of 128 lanes, 128 vertices
+    /// and 128 primitives (as the title's are) that exports its position
+    /// and declares `rows` beside it.
+    fn mesh_container(rows: &[SigRow]) -> Vec<u8> {
+        use crate::dxbc::FourCC;
+        let words = [
+            0x7E08_02F2u32, // v_mov_b32 v4, 1.0
+            0x7E12_02FF,    // v_mov_b32 v9, 0x80000000 (culled)
+            0x8000_0000,
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xF800_08CF, // exp pos0 v4, v4, v4, v4 done
+            0x0404_0404,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut blob = fssm(&[(HwStage::Ms, &code)]);
+        let e = stage_data_at(&blob, HwStage::Ms);
+        blob[e + MS_INFO..][..8].copy_from_slice(&[0x80, 0, 0x80, 0, 0x80, 0, 0, 2]);
+        let native = part(&[(KIND_NATIVE, &xbch(&blob))]);
+        let mut all: Vec<SigRow> = vec![("SV_Position", 0, 1, 0, 0xF, 0)];
+        all.extend_from_slice(rows);
+        crate::dxbc::build(&[(FourCC::DXIL, &native), (FourCC::OSG1, &signature_part(&all))])
+    }
+
+    /// What a translated mesh shader declares: the vertex and primitive
+    /// maxima (`PSV0`) and its output elements as (name, index, components).
+    fn mesh_declares(dxil: &[u8]) -> ((u16, u16), Vec<(String, u32, u32)>) {
+        use crate::dxbc::{Container, FourCC};
+        let c = Container::parse(dxil).expect("a container");
+        let psv = c.part(FourCC::PSV0).expect("PSV0").data;
+        let half = |at: usize| u16::from_le_bytes([psv[at], psv[at + 1]]);
+        let osg = c.part(FourCC::OSG1).expect("OSG1").data;
+        let (count, base) = (u32_at(osg, 0).unwrap() as usize, u32_at(osg, 4).unwrap() as usize);
+        let rows = (0..count)
+            .map(|i| {
+                let at = base + 32 * i;
+                let name_at = u32_at(osg, at + 4).unwrap() as usize;
+                let name = osg[name_at..].split(|&b| b == 0).next().unwrap();
+                (
+                    String::from_utf8_lossy(name).into_owned(),
+                    u32_at(osg, at + 8).unwrap(),
+                    osg[at + 24].count_ones(),
+                )
+            })
+            .collect();
+        ((half(16), half(18)), rows)
+    }
+
+    /// #4672: a mesh program whose outputs pass D3D12's 32 KiB at the
+    /// title's 128 vertices. 64 scalars a vertex are the limit and need
+    /// nothing; one more needs linking. The maxima stay the title's either
+    /// way (lane n writes vertex n of the title's meshlet: a lower count
+    /// would drop vertices), and the linked program declares what the pixel
+    /// program reads, no more, which fits.
+    #[test]
+    fn oversized_mesh_outputs_fit_linked_at_the_title_maxima() {
+        use crate::dxbc::FourCC;
+        use crate::emit;
+        let texcoords = |n: u32| -> Vec<SigRow> { (0..n).map(|i| ("TEXCOORD", i, 0, i + 1, 0xF, 0)).collect() };
+        let scalars = |rows: &[(String, u32, u32)]| rows.iter().map(|r| r.2).sum::<u32>();
+
+        // Position and 15 rows of four: 64 scalars, 32,768 bytes.
+        let at_limit = mesh_container(&texcoords(15));
+        let fits = emit::translate(&at_limit).expect("at the limit");
+        assert!(!emit::mesh_requires_link(&fits.dxil).unwrap());
+        let (maxima, rows) = mesh_declares(&fits.dxil);
+        assert_eq!((maxima, scalars(&rows)), ((128, 128), 64));
+
+        // One scalar more: 33,280 bytes.
+        let mut over_rows = texcoords(15);
+        over_rows.push(("COLOR", 0, 0, 16, 0x1, 0));
+        let over = mesh_container(&over_rows);
+        let template = emit::translate(&over).expect("past the limit");
+        assert!(emit::mesh_requires_link(&template.dxil).unwrap());
+        let (maxima, rows) = mesh_declares(&template.dxil);
+        assert_eq!((maxima, scalars(&rows)), ((128, 128), 65));
+
+        // A pixel program reading TEXCOORD3.xy and COLOR0.x of them.
+        let pixel = crate::dxbc::build(&[(
+            FourCC::ISG1,
+            &signature_part(&[
+                ("TEXCOORD", 3, 0, 0, 0xF, 0x3),
+                ("COLOR", 0, 0, 1, 0x1, 0x1),
+                ("TEXCOORD", 7, 0, 2, 0xF, 0),
+            ]),
+        )]);
+        let linked = emit::link_mesh(&over, Some(&pixel)).expect("linked");
+        assert!(!emit::mesh_requires_link(&linked.dxil).unwrap());
+        let (maxima, rows) = mesh_declares(&linked.dxil);
+        assert_eq!(maxima, (128, 128));
+        assert_eq!(
+            rows,
+            [("SV_Position".to_owned(), 0, 4), ("TEXCOORD".to_owned(), 3, 2), ("COLOR".to_owned(), 0, 1)]
+        );
+        // What binds is the template's: one title shader, one root layout.
+        assert_eq!(linked.user_data, template.user_data);
+        assert_eq!(
+            (&linked.root_cbvs, &linked.root_srvs, &linked.root_uavs),
+            (&template.root_cbvs, &template.root_srvs, &template.root_uavs)
+        );
+
+        // A depth-only pipeline (no pixel program) keeps the position alone.
+        let depth = emit::link_mesh(&over, None).expect("linked for depth");
+        assert_eq!(mesh_declares(&depth.dxil), ((128, 128), vec![("SV_Position".to_owned(), 0, 4)]));
+
+        // A pixel program reading all 65 scalars cannot be helped: the link
+        // is refused (the host then makes the pipeline from the template).
+        let all: Vec<SigRow> = over_rows.iter().map(|&(n, i, s, r, m, _)| (n, i, s, r, m, m)).collect();
+        let greedy = crate::dxbc::build(&[(FourCC::ISG1, &signature_part(&all))]);
+        assert!(emit::link_mesh(&over, Some(&greedy)).is_err());
+
+        // The scope of a link does not leak into the next translation.
+        assert_eq!(emit::translate(&over).unwrap(), template);
+    }
+
     #[test]
     fn finds_graphics_programs() {
         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
