@@ -4000,6 +4000,8 @@ fn is_view(start: usize, end: usize) -> bool {
 fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+    #[cfg(windows)]
+    crate::arena::mirror::guarded_blocks(from * BLOCK, to * BLOCK);
     protect_here(g, from, to, soft);
     cover(g, from, to);
 }

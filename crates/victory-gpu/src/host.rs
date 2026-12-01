@@ -13212,6 +13212,13 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
+                    // Over the pool's mirror: what the title's CPU wrote is
+                    // sent into the mirror (`arena_uploads::send`), found by
+                    // the submission's one asking, which these ranges are
+                    // still in (`copy_spans`): nothing to refresh.
+                    if shadow.in_place() && crate::arena::mirror::skips_refresh(*address, *len) {
+                        continue;
+                    }
                     batch.add(shadow, *address, *len);
                     continue;
                 }
@@ -14240,6 +14247,8 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        #[cfg(windows)]
+        crate::arena::mirror::refreshed(from, copied as u64, us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);

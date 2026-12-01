@@ -242,7 +242,7 @@ static REFUSALS: [AtomicU64; REFUSED] = [const { AtomicU64::new(0) }; REFUSED];
 /// Buffers and views made over the mirror, textures, textures detiled from
 /// it; ranges sent, their bytes and the microseconds the reading took;
 /// submissions that sent any.
-static COUNTS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+static COUNTS: [AtomicU64; 39] = [const { AtomicU64::new(0) }; 39];
 const BUFFERS: usize = 0;
 const TEXTURES: usize = 1;
 const DETILED: usize = 2;
@@ -369,6 +369,102 @@ pub(crate) fn texture_read(at: usize, len: usize) {
         COUNTS[TEX_GPU].fetch_add(1, Relaxed);
         COUNTS[TEX_GPU_BYTES].fetch_add(len as u64, Relaxed);
     }
+}
+
+/// Whether a refresh of `[at, at + len)` of a copy in place is left out
+/// (`VICTORY_POOL_REFRESH_SKIP=1`, off by default): it lies in the pool's
+/// mirror, whose bytes `send` keeps. Counted. Some textures went gray with
+/// it on (2026-12-01): not yet to be relied on.
+pub(crate) fn skips_refresh(at: usize, len: usize) -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    if !pool_on() || !*SKIP.get_or_init(|| std::env::var_os("VICTORY_POOL_REFRESH_SKIP").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let Some(made) = POOL.get().and_then(Option::as_ref) else {
+        return false;
+    };
+    if at < made.at || at + len > made.at + made.len {
+        return false;
+    }
+    COUNTS[26].fetch_add(1, Relaxed);
+    COUNTS[27].fetch_add(len as u64, Relaxed);
+    true
+}
+
+/// The write watch made `[from, to)` read-only (a guard): its bytes in the
+/// pool (28) and elsewhere (29) counted.
+pub(crate) fn guarded_blocks(from: usize, to: usize) {
+    let (pool, len) = match POOL.get().and_then(Option::as_ref) {
+        Some(m) => (to.min(m.at + m.len).saturating_sub(from.max(m.at)), to - from),
+        None => (0, to - from),
+    };
+    COUNTS[28].fetch_add(pool as u64, Relaxed);
+    COUNTS[29].fetch_add((len - pool) as u64, Relaxed);
+}
+
+/// The refreshes elsewhere that copied, by 64 MiB of address: refreshes,
+/// bytes, microseconds, an address seen there.
+static ELSEWHERE: Mutex<BTreeMap<usize, (u64, u64, u64, usize)>> = Mutex::new(BTreeMap::new());
+
+/// The largest of [`ELSEWHERE`] since the last line, each with the
+/// allocation it lies in (`VirtualQuery`: base, bytes, type, protection).
+fn elsewhere_line(frames: f64) -> String {
+    let taken = std::mem::take(&mut *ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut all: Vec<(usize, (u64, u64, u64, usize))> = taken.into_iter().collect();
+    let (buckets, n_all) = (all.len(), all.iter().map(|b| b.1.0).sum::<u64>());
+    // (By time: the many small ones count.)
+    all.sort_unstable_by(|a, b| b.1.2.cmp(&a.1.2));
+    all.truncate(8);
+    let mut out = format!(" {buckets} buckets, {:.0} refreshes;", n_all as f64 / frames);
+    for (bucket, (n, bytes, us, seen)) in all {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own process's address space into a local.
+        let got = unsafe { VirtualQuery(seen as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let what = if got == 0 {
+            String::from("?")
+        } else {
+            format!(
+                "alloc {:#x} region {:#x}+{:#x} type {:#x} protect {:#x}",
+                info.AllocationBase as usize,
+                info.BaseAddress as usize,
+                info.RegionSize,
+                info.Type,
+                info.AllocationProtect
+            )
+        };
+        out.push_str(&format!(
+            " [{:#x}: {:.0} refreshes, {:.2} MB, {:.2} ms; {what}]",
+            bucket << 26,
+            n as f64 / frames,
+            bytes as f64 / frames / 1e6,
+            us as f64 / frames / 1e3
+        ));
+    }
+    out
+}
+
+/// A copy's refresh from title address `from` copied `bytes` in `us`:
+/// counted by region (the pool, the arena, the rest): refreshes, bytes,
+/// microseconds (30 on).
+pub(crate) fn refreshed(from: usize, bytes: u64, us: u64) {
+    let region = if in_pool(from) {
+        0
+    } else if crate::arena::range().is_some_and(|(a, b)| (a..b).contains(&from)) {
+        1
+    } else {
+        2
+    };
+    if region == 2 && bytes != 0 {
+        let mut b = ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner());
+        let e = b.entry(from >> 26).or_insert((0, 0, 0, from));
+        e.0 += 1;
+        e.1 += bytes;
+        e.2 += us;
+    }
+    COUNTS[30 + region * 3].fetch_add(1, Relaxed);
+    COUNTS[31 + region * 3].fetch_add(bytes, Relaxed);
+    COUNTS[32 + region * 3].fetch_add(us, Relaxed);
 }
 
 /// Whether the pool is mirrored.
@@ -1475,14 +1571,28 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let per = |n: u64| n as f64 / frames;
-    let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept, send_us, pool_back_us, plan_us, take_us, record_us, parts, made_copy, made_out] =
+    let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept, send_us, pool_back_us, plan_us, take_us, record_us, parts, made_copy, made_out, skipped, skipped_bytes, guard_pool, guard_else, r0, b0, u0, r1, b1, u1, r2, b2, u2] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     census_write();
     if pool_on() {
+        tracing::info!("refreshes elsewhere that copied, per frame, by 64 MiB of address:{}", elsewhere_line(frames));
         tracing::info!(
-            "pool mirror (VICTORY_POOL_MIRROR): a frame, on the submitting thread {:.2} ms sending, {:.2} ms recording the copy-back ({:.2} planning, {:.2} its buffers, {:.2} recording; {:.0} parts, {:.1} MB copy and {:.1} MB packed buffers made); {:.2} ms looking at the write watch, {:.2} MB found written by the title's CPU; shaders declared to write {:.2} MB in it; \
+            "pool mirror (VICTORY_POOL_MIRROR): a frame, refreshes of copies that copied (count, MB, ms of all threads): in the pool {:.0} {:.2} {:.2},              the arena {:.0} {:.2} {:.2}, elsewhere {:.0} {:.2} {:.2}; guards put on {:.1} MB in the pool and {:.1} MB elsewhere; {:.0} refreshes ({:.1} MB) of copies over it left out; on the submitting thread {:.2} ms sending, {:.2} ms recording the copy-back ({:.2} planning, {:.2} its buffers, {:.2} recording; {:.0} parts, {:.1} MB copy and {:.1} MB packed buffers made); {:.2} ms looking at the write watch, {:.2} MB found written by the title's CPU; shaders declared to write {:.2} MB in it; \
              {:.2} MB of pages the title's CPU wrote sent over such bytes; landed back: {:.2} MB read out of it twice, {:.3} MB put into title memory, \
              {:.2} ms on the landing thread, {:.1} submissions or blocks dropped unlanded; steps declared {:.1}, noted {:.1};              textures read from title memory over bytes shaders write in the mirror: {:.1} refreshes, {:.2} MB",
+            per(r0),
+            per(b0) / 1e6,
+            per(u0) / 1e3,
+            per(r1),
+            per(b1) / 1e6,
+            per(u1) / 1e3,
+            per(r2),
+            per(b2) / 1e6,
+            per(u2) / 1e3,
+            per(guard_pool) / 1e6,
+            per(guard_else) / 1e6,
+            per(skipped),
+            per(skipped_bytes) / 1e6,
             per(send_us) / 1e3,
             per(pool_back_us) / 1e3,
             per(plan_us) / 1e3,
