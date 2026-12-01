@@ -16,9 +16,20 @@
 //! refused before a frame is drawn. `d3d12.dll` is imported the usual way
 //! there: loaded before `main`, it reads the 614 the static starts with, which
 //! is the version the `D3D12` folder holds.
+//!
+//! `/HIGHENTROPYVA:NO`: the address space is randomised from a low start, not
+//! from one above 2^40. Mappings the driver places itself (the card's memory
+//! mapped for the CPU, `victory_gpu::cardpool`) then land where the title's
+//! addresses lie, below the by-address directory's 2^37: with high entropy
+//! they were always above 2^40 (RTX 3080, 2026-12-01), out of the title's
+//! window. Measured cost: our own memory lands among the title's, and the
+//! Series X profile's 6.5 GB heap found its window fragmented (largest free
+//! run 6 GB; the title's spare given back, `VICTORY_TITLE_SPARE_MB`); the
+//! Series S profile was unaffected in six runs.
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
+            println!("cargo:rustc-link-arg-bins=/HIGHENTROPYVA:NO");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
