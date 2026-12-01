@@ -1,0 +1,730 @@
+//! The title's write-combined GPU memory in the card's own memory, mapped
+//! for the CPU (`VICTORY_CARD_POOLS=<reservation MiB>:<front MiB>`, off by
+//! default): the title's stores there are the upload, as a PC game's are
+//! into an upload heap on a card with a resizable BAR, and none of our
+//! copying stands between them and the card.
+//!
+//! Why, measured on an RTX 3080 (Series S profile, 2026-12-01): the title
+//! makes all its GPU memory while it loads and none after (two drives of
+//! several minutes, Series X at three resolutions too). One reservation of
+//! 185 MiB holds the 174 MiB buffer the instance-culling programs, the
+//! constant ring and the indirect arguments live in; the title splits it at
+//! fixed offsets into a GPU-read-only part (10 MiB), three write-combined
+//! parts (1, 27 and 47 MiB: memory its CPU writes and does not read) and a
+//! cached part (100 MiB). Every byte of it goes through the guards, the
+//! write watch, refreshes and sends, and what shaders write there through
+//! the compare and the landing. A store into the card's memory through a
+//! mapping costs ~10 ns against ~3 in the PC's; a load ~540 ns against 0.2:
+//! only memory the title's CPU writes and does not read belongs there. The
+//! title's loads of its write-combined pools, sampled: ~0 a frame in the
+//! reservation's parts. The read-only part's ~300 (most of them `memcpy`)
+//! cost ~0.15 ms, so it goes with them; the cached part stays in the PC's
+//! memory with a copy of ours as before.
+//!
+//! How: the first `front` bytes are a heap of the card's memory mapped for
+//! the CPU (`D3D12_HEAP_TYPE_GPU_UPLOAD`); the driver gives each heap its
+//! address range when it is made, from the bottom up, so the range right
+//! behind is free when nothing else is made first. Its address is the
+//! reservation's: the title's own offsets then fall on the card's memory for
+//! the front parts and, behind them, on the PC's memory `victory-hle`'s
+//! `xmem` reserves there at once, as it would have reserved the whole. A
+//! second heap of the card's own memory holds the back part's copy. Both
+//! need high-entropy address randomisation off (`/HIGHENTROPYVA:NO`):
+//! with it the driver's ranges lie above 2^40, outside the title's window
+//! and the by-address directory's reach, and nothing is done.
+//!
+//! This is the memory's half; the copies' half (buffers in the front in
+//! place, the 174 MiB buffer's front tiles from the first heap and its back
+//! from the second) is `crate::shadow`'s.
+#![cfg(windows)]
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+/// The by-address directory's reach (`victory_shader::emit::MEMORY_PAGES`
+/// pages of 64 KiB): title memory above it is read as 0 by shaders.
+const TOP: u64 = 1 << 37;
+/// Heaps made before one has room behind it.
+const TRIES: usize = 8;
+
+/// The reservation asked for, the bytes at its start that stay in the PC's
+/// memory, and the bytes after them that go in the card's memory mapped for
+/// the CPU (`<reservation MiB>:<PC MiB>:<card MiB>`, or
+/// `<reservation MiB>:<card MiB>` with none in the PC's first).
+///
+/// The title's 185 MiB reservation: `185:11:74`. Its first 11 MiB (the
+/// GPU-read-only part and the 1 MiB after it) hold its descriptor heap,
+/// whose slots our list recording reads at every draw (`crate::draw`'s table
+/// hashes, `crate::descriptor::record_at`): in the card's memory each read
+/// is ~540 ns, and with them there the game ran at 4 fps (Series S,
+/// 2026-12-01, the list workers at 70% each).
+fn asked() -> Option<(u64, u64, u64)> {
+    static ASKED: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = std::env::var("VICTORY_CARD_POOLS").ok()?;
+        let n: Vec<u64> = v.split(':').map(|p| p.trim().parse::<u64>().ok().map(|m| m << 20)).collect::<Option<_>>()?;
+        let (total, lead, card) = match n[..] {
+            [total, card] => (total, 0, card),
+            [total, lead, card] => (total, lead, card),
+            _ => return None,
+        };
+        (card > 0 && lead + card <= total && lead % (64 << 10) == 0 && card % (64 << 10) == 0).then_some((total, lead, card))
+    })
+}
+
+/// One reservation made so.
+#[allow(dead_code)] // (the heaps are held for the process's life; the copies' half reads them)
+pub struct Pool {
+    /// The title's address of its first byte.
+    pub base: u64,
+    pub front: u64,
+    pub back: u64,
+    front_heap: ID3D12Heap,
+    /// A buffer over all of the front heap, mapped for the CPU.
+    front_buffer: ID3D12Resource,
+    /// The card's side of the back's copy; made once the back is reserved
+    /// ([`behind_reserved`]): a heap made earlier would take the range
+    /// behind the front.
+    back_heap: Option<ID3D12Heap>,
+    /// The card's side of the copy of the part of the title's buffer before
+    /// the card part (in the PC's memory there), made with the buffer.
+    lead_heap: Option<ID3D12Heap>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pool {}
+
+static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// The front's title addresses, for asking without the lock.
+static FRONT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The whole reservation's title addresses (for the calls `xmem` tells).
+static WHOLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether `[at, at + len)` touches a reservation made so, front or back:
+/// `xmem` tells each call of the title's there (its setup, while this is
+/// new).
+pub fn in_reservation(at: u64, len: u64) -> bool {
+    let (lo, hi) = (WHOLE[0].load(Relaxed), WHOLE[1].load(Relaxed));
+    lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo
+}
+
+/// Whether `[at, at + len)` touches the front of a reservation made so.
+pub fn in_front(at: u64, len: u64) -> bool {
+    let (lo, hi) = (FRONT[0].load(Relaxed), FRONT[1].load(Relaxed));
+    lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo
+}
+
+/// The front's title addresses, if a reservation was made so.
+pub fn front() -> Option<(u64, u64)> {
+    let lo = FRONT[0].load(Relaxed);
+    (lo != 0).then(|| (lo, FRONT[1].load(Relaxed)))
+}
+
+/// The title asks for a reservation of `size` bytes with no address: if it is
+/// the one asked for, its card part is made in the card's memory, with room
+/// for the PC part before it and the rest behind it, and the reservation's
+/// address, the PC part's bytes and the card part's are returned. The caller
+/// reserves the two PC parts at once. `None`: not this one, or it could not
+/// be made so (said), and the reservation is made as always.
+///
+/// Room before: each heap takes its range when it is made, from the bottom
+/// up, so a heap of the PC part's size made first lies right before the card
+/// part's; let go, its range is the PC part's.
+pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
+    let (total, lead, front) = asked()?;
+    if size != total {
+        return None;
+    }
+    if POOL.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return None;
+    }
+    let Some(host) = crate::host::host() else {
+        tracing::warn!("card pools: no device yet when the title asked for its reservation; made as always (VICTORY_CARD_POOLS)");
+        return None;
+    };
+    let device = &host.device;
+    let mut fillers = Vec::new();
+    // Holds of tries that failed: kept, as the heaps are, so the next try's
+    // hold and heap lie further on; let go at the end.
+    let mut holds: Vec<u64> = Vec::new();
+    let release = |hold: u64| {
+        if hold != 0 {
+            // SAFETY: our own reservation.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(hold as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    };
+    for attempt in 1..=TRIES {
+        // The PC part's room: an address reservation of ours, from the bottom
+        // up as the heap's range will be, so that range lies right behind it.
+        // Let go just before `xmem` reserves it for the title.
+        // SAFETY: a fresh reservation of address space only.
+        let hold = if lead > 0 {
+            let at = unsafe {
+                windows_sys::Win32::System::Memory::VirtualAlloc(
+                    std::ptr::null(),
+                    lead as usize,
+                    windows_sys::Win32::System::Memory::MEM_RESERVE,
+                    windows_sys::Win32::System::Memory::PAGE_NOACCESS,
+                )
+            };
+            at as u64
+        } else {
+            0
+        };
+        let made = front_heap(device, front);
+        let (heap, buffer, at) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                tracing::warn!(%e, "card pools: no heap in the card's memory mapped for the CPU (GPU upload heaps need a resizable BAR); made as always");
+                return None;
+            }
+        };
+        if at + front + (total - lead - front) > TOP || at < lead {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                "card pools: the card's memory is mapped above the title's window (high-entropy address randomisation is on: \
+                 /HIGHENTROPYVA:NO turns it off); made as always"
+            );
+            return None;
+        }
+        let back = total - lead - front;
+        let room_before = lead == 0 || hold == at - lead;
+        // (Nothing behind: the card part runs to the reservation's end.)
+        let room_behind = back == 0 || free(at + front, back);
+        tracing::info!(
+            attempt,
+            hold = format_args!("{hold:#x}"),
+            at = format_args!("{at:#x}"),
+            room_before,
+            room_behind,
+            "card pools: a try"
+        );
+        // (The room before stays held till `xmem` reserves it:
+        // [`let_go_of_the_room_before`]. Let go here, another thread took it
+        // in the moment before the reservation: error 487, 2026-12-01.)
+        if room_before && room_behind {
+            HOLD.store(hold, Relaxed);
+            crate::host::name(&buffer, || format!("title memory {at:#x}+{front:#x} in the card's memory, mapped"));
+            tracing::info!(
+                attempt,
+                "card pools: the title's reservation of {total:#x} bytes at {:#x}: its first {lead:#x} in the PC's memory, the {front:#x} \
+                 at {at:#x} in the card's memory mapped for the CPU, the {back:#x} behind in the PC's (VICTORY_CARD_POOLS)",
+                at - lead
+            );
+            *POOL.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Pool { base: at, front, back, front_heap: heap, front_buffer: buffer, back_heap: None, lead_heap: None });
+            FRONT[1].store(at + front, Relaxed);
+            FRONT[0].store(at, Relaxed);
+            WHOLE[1].store(at + front + back, Relaxed);
+            WHOLE[0].store(at - lead, Relaxed);
+            // (The fillers let go: their ranges lie below, out of the way.)
+            drop(fillers);
+            holds.into_iter().for_each(release);
+            return Some((at - lead, lead, front));
+        }
+        // Taken behind: held so the next heap's range lies further on.
+        fillers.push((heap, buffer));
+        holds.push(hold);
+    }
+    tracing::warn!("card pools: no range with room behind in {TRIES} heaps; made as always");
+    None
+}
+
+/// The room before the card part, held by [`reserve`] till the caller
+/// reserves it for the title (0: none).
+static HOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The caller of [`reserve`] reserves the room before the card part now: our
+/// hold of it let go, as late as can be (any thread's allocation could take
+/// a free range in between).
+pub fn let_go_of_the_room_before() {
+    let hold = HOLD.swap(0, Relaxed);
+    if hold != 0 {
+        // SAFETY: our own reservation of address space, made by `reserve`.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(hold as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+
+/// Whether `[at, at + len)` is free address space, all of it.
+fn free(at: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut q: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size; any address may be asked.
+    let asked = unsafe { VirtualQuery(at as *const _, &mut q, size_of_val(&q)) } != 0;
+    asked && q.State == MEM_FREE && q.BaseAddress as u64 + q.RegionSize as u64 >= at + len
+}
+
+fn make_heap(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64) -> windows::core::Result<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: size,
+        Properties: D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: a valid description; the out pointer is ours.
+    unsafe { device.CreateHeap(&desc, &mut heap)? };
+    heap.ok_or_else(windows::core::Error::empty)
+}
+
+pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    }
+}
+
+/// A heap of `size` bytes of the card's memory mapped for the CPU, a buffer
+/// over all of it, and the title address it is mapped at.
+fn front_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, u64)> {
+    let heap = make_heap(device, D3D12_HEAP_TYPE_GPU_UPLOAD, size)?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer over the whole heap; the out pointer is ours.
+    unsafe { device.CreatePlacedResource(&heap, 0, &buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)? };
+    let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+    let mut at = std::ptr::null_mut();
+    // SAFETY: our buffer, mapped whole for the process's life.
+    unsafe { buffer.Map(0, None, Some(&mut at))? };
+    Ok((heap, buffer, at as u64))
+}
+
+/// The caller reserved the back behind the front ([`reserve`]): the heap for
+/// its copy's card side is made now. Without it the title's buffer across
+/// the front is copied as always (its front part read over the bus).
+pub fn behind_reserved() {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool.as_mut() else { return };
+    let Some(host) = crate::host::host() else { return };
+    if pool.back == 0 {
+        return;
+    }
+    match make_heap(&host.device, D3D12_HEAP_TYPE_DEFAULT, pool.back) {
+        Ok(h) => pool.back_heap = Some(h),
+        Err(e) => tracing::warn!(%e, "card pools: no heap for the back's copy; the title's buffer across the front is copied as always"),
+    }
+}
+
+/// Undoes [`reserve`] when the back could not be reserved behind the front:
+/// the reservation is then made as always.
+pub fn abandon() {
+    let_go_of_the_room_before();
+    FRONT[0].store(0, Relaxed);
+    FRONT[1].store(0, Relaxed);
+    WHOLE[0].store(0, Relaxed);
+    WHOLE[1].store(0, Relaxed);
+    if let Some(pool) = POOL.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        // SAFETY: mapped when made.
+        unsafe { pool.front_buffer.Unmap(0, None) };
+        tracing::warn!(base = format_args!("{:#x}", pool.base), "card pools: the back could not be reserved behind the front; made as always");
+    }
+}
+
+/// The front heap, for a copy in place over a buffer in it.
+pub(crate) fn the_front_heap() -> Option<ID3D12Heap> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.front_heap.clone())
+}
+
+/// A buffer of `size` bytes over the back heap from its start: the card's
+/// side of the copy of the part behind the front (the same memory the
+/// buffer across the front shows behind its front tiles).
+pub(crate) fn back_buffer(size: u64) -> Option<ID3D12Resource> {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = pool.as_ref()?;
+    let heap = pool.back_heap.as_ref()?;
+    if size > pool.back {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer at the heap's start, within it; the out pointer is ours.
+    if let Err(e) = unsafe { host.device.CreatePlacedResource(heap, 0, &buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) } {
+        tracing::warn!(%e, "card pools: no buffer over the back heap");
+        return None;
+    }
+    buffer
+}
+
+/// A buffer of `size` bytes over the heap of the copy before the card part.
+pub(crate) fn lead_buffer(size: u64) -> Option<ID3D12Resource> {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let heap = pool.as_ref()?.lead_heap.as_ref()?.clone();
+    drop(pool);
+    let host = crate::host::host()?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer at the heap's start, within it; the out pointer is ours.
+    if let Err(e) = unsafe { host.device.CreatePlacedResource(&heap, 0, &buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) } {
+        tracing::warn!(%e, "card pools: no buffer over the heap before the card part");
+        return None;
+    }
+    buffer
+}
+
+/// Title memory `[start, start + len)`, if it lies whole in the front: the
+/// front heap's buffer, at the title memory's place in it (a copy in place,
+/// `crate::shadow`'s: the title's bytes are the card's).
+pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Placed> {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = pool.as_ref()?;
+    if start < pool.base || start + len.max(1) > pool.base + pool.front {
+        return None;
+    }
+    let bias = start - pool.base;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { pool.front_buffer.GetGPUVirtualAddress() } + bias;
+    Some(crate::inplace::Placed { buffer: pool.front_buffer.clone(), heap: pool.front_heap.clone(), gpu, bias, keep: None })
+}
+
+/// A title buffer of `size` bytes from `start` that begins in the front and
+/// reaches behind it: one buffer for the card whose tiles from `start` to the
+/// front's end are the front heap's (the title's bytes, nothing to copy) and
+/// whose tiles behind are the back heap's (the card's side of the copy of the
+/// cached part, kept as any copy's). With the title address where the front
+/// ends. Mapped on the host's queue, and waited for (once, while the title
+/// loads).
+pub(crate) fn reserved_for(start: u64, size: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    const TILE: u64 = 64 << 10;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = pool.as_mut()?;
+    let (front_end, end) = (pool.base + pool.front, pool.base + pool.front + pool.back);
+    // (A part before the card part: in the PC's memory, a copy of its own.)
+    let lead = pool.base.saturating_sub(start);
+    // (A buffer whole in the card part is placed there as it is; one that
+    // ends at the card part's end, with nothing behind it, is taken here.)
+    let crosses = start < pool.base && start + size > pool.base || start + size > front_end;
+    if start >= front_end || !crosses || start + size > end || lead % TILE != 0 || (start.max(pool.base) - pool.base) % TILE != 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    if lead > 0 && pool.lead_heap.is_none() {
+        match make_heap(&host.device, D3D12_HEAP_TYPE_DEFAULT, lead) {
+            Ok(h) => pool.lead_heap = Some(h),
+            Err(e) => {
+                tracing::warn!(%e, "card pools: no heap for the copy before the card part; copied as always");
+                return None;
+            }
+        }
+    }
+    let device = &host.device;
+    let mut reserved: Option<ID3D12Resource> = None;
+    // SAFETY: a valid description; the out pointer is ours.
+    if let Err(e) = unsafe { device.CreateReservedResource(&buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) } {
+        tracing::warn!(%e, "card pools: no reserved buffer for the title's buffer across the front; copied as always");
+        return None;
+    }
+    let reserved = reserved?;
+    let queue = host.queue();
+    let lead_tiles = (lead / TILE) as u32;
+    // (Up to the card part's end, or the buffer's if that comes first.)
+    let front_tiles = (((start + size).min(front_end) - start.max(pool.base)).div_ceil(TILE)) as u32;
+    let back_tiles = (size.div_ceil(TILE) as u32).saturating_sub(lead_tiles + front_tiles);
+    let map = |at: u32, tiles: u32, heap: &ID3D12Heap, offset: u32| {
+        let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: at, Y: 0, Z: 0, Subresource: 0 };
+        let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: tiles, Height: 1, Depth: 1 };
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        // SAFETY: one region and one range, inside the buffer and the heap.
+        unsafe {
+            queue.UpdateTileMappings(&reserved, 1, Some(&coordinate), Some(&region), heap, 1, Some(&flags), Some(&offset), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE)
+        };
+    };
+    let back_heap = pool.back_heap.as_ref();
+    if back_tiles > 0 && back_heap.is_none() {
+        return None;
+    }
+    if let Some(lead_heap) = pool.lead_heap.as_ref().filter(|_| lead_tiles > 0) {
+        map(0, lead_tiles, lead_heap, 0);
+    }
+    map(lead_tiles, front_tiles, &pool.front_heap, ((start.max(pool.base) - pool.base) / TILE) as u32);
+    if let Some(back_heap) = back_heap.filter(|_| back_tiles > 0) {
+        map(lead_tiles + front_tiles, back_tiles, back_heap, 0);
+    }
+    // (Before any list uses it, on whichever queue: waited for here.)
+    // SAFETY: a fence of ours on the host's queue; waited for once.
+    let waited = unsafe {
+        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).and_then(|fence| {
+            queue.Signal(&fence, 1)?;
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+            fence.SetEventOnCompletion(1, event)?;
+            windows::Win32::System::Threading::WaitForSingleObject(event, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            Ok(())
+        })
+    };
+    if let Err(e) = waited {
+        tracing::warn!(%e, "card pools: the reserved buffer's mapping could not be waited for; copied as always");
+        return None;
+    }
+    crate::host::name(&reserved, || format!("title buffer {start:#x}+{size:#x}: front in the card's memory mapped, the rest a copy"));
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        size,
+        lead_tiles,
+        front_tiles,
+        back_tiles,
+        "card pools: the title's buffer across the card part: that part the title's own bytes on the card, before and behind it copies"
+    );
+    Some((reserved, pool.base, front_end))
+}
+
+/// The isolation test of the combination that hung the PC on 2026-12-01: CPU
+/// stores into a heap of the card's memory mapped for the CPU while the card
+/// works on it, alone, and with that heap also tile-mapped into a reserved
+/// buffer (as [`reserved_for`] does). Its own device on the card with the most
+/// memory of its own; no title. Run one stage a process:
+///
+/// `VICTORY_ISOLATION_STAGE=<1..4> cargo test -p victory-gpu --profile diag --features diagnostics --lib cardpool::tests::upload_heap_under_load -- --ignored --nocapture`
+///
+/// Stages: 1 the mapped heap alone; 2 the same heap also tile-mapped into a
+/// reserved buffer the card reads and writes through; 3 as 2, the writers at
+/// time-critical priority, each pinned to a core (as console titles run
+/// theirs); 4 as 2, the writers loading now and then too. Each step is told on
+/// stderr and appended to `VICTORY_ISOLATION_LOG` (`F:\gta\bench\isolation.log`
+/// without it), flushed to the disk before the step runs: after a hang, its
+/// last line names the step.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+
+    const TILE: u64 = 64 << 10;
+    const FRONT: u64 = 85 << 20;
+    const BACK: u64 = 100 << 20;
+    /// The title's buffer starts this far into the front.
+    const SKIP: u64 = 11 << 20;
+    const SECONDS: u64 = 5;
+
+    fn say(line: &str) {
+        eprintln!("isolation: {line}");
+        let path = std::env::var("VICTORY_ISOLATION_LOG").unwrap_or_else(|_| r"F:\gta\bench\isolation.log".into());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let _ = writeln!(f, "{ms} {line}");
+            let _ = f.sync_data();
+        }
+    }
+
+    /// A device on the adapter with the most memory of its own.
+    fn device() -> Option<ID3D12Device> {
+        // SAFETY: plain DXGI and D3D12 calls; out pointers are ours.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut best: Option<(usize, IDXGIAdapter1, String)> = None;
+            for i in 0.. {
+                let Ok(a) = factory.EnumAdapters1(i) else { break };
+                let Ok(d) = a.GetDesc1() else { continue };
+                let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string();
+                if best.as_ref().is_none_or(|b| d.DedicatedVideoMemory > b.0) {
+                    best = Some((d.DedicatedVideoMemory, a, name));
+                }
+            }
+            let (_, adapter, name) = best?;
+            say(&format!("adapter: {name}"));
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut dev).ok()?;
+            dev
+        }
+    }
+
+    struct Gpu {
+        queue: ID3D12CommandQueue,
+        fence: ID3D12Fence,
+        value: u64,
+        allocator: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+    }
+
+    impl Gpu {
+        fn new(device: &ID3D12Device) -> windows::core::Result<Gpu> {
+            // SAFETY: valid descriptions.
+            unsafe {
+                let queue: ID3D12CommandQueue =
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                Ok(Gpu { queue, fence, value: 0, allocator, list })
+            }
+        }
+
+        /// Records `f` and runs it; false if the card has not finished in 5 s.
+        fn run(&mut self, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+            // SAFETY: our list, allocator, queue and fence; waited for before reuse.
+            unsafe {
+                if self.allocator.Reset().is_err() || self.list.Reset(&self.allocator, None).is_err() {
+                    return false;
+                }
+                f(&self.list);
+                if self.list.Close().is_err() {
+                    return false;
+                }
+                let Ok(list) = self.list.cast::<ID3D12CommandList>() else { return false };
+                self.queue.ExecuteCommandLists(&[Some(list)]);
+                self.value += 1;
+                if self.queue.Signal(&self.fence, self.value).is_err() {
+                    return false;
+                }
+                let Ok(event) = windows::Win32::System::Threading::CreateEventW(None, false, false, None) else { return false };
+                let _ = self.fence.SetEventOnCompletion(self.value, event);
+                let waited = windows::Win32::System::Threading::WaitForSingleObject(event, 5_000);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                waited == windows::Win32::Foundation::WAIT_OBJECT_0
+            }
+        }
+    }
+
+    fn committed(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+        let mut r: Option<ID3D12Resource> = None;
+        let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        let mut desc = buffer_desc(size);
+        if kind != D3D12_HEAP_TYPE_DEFAULT {
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        }
+        // SAFETY: valid descriptions; the out pointer is ours.
+        unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)? };
+        r.ok_or_else(windows::core::Error::empty)
+    }
+
+    /// CPU writers into `[at, at + len)` until `stop`: scattered stores, and a
+    /// load every `load_every` stores when not 0. Time-critical and pinned with
+    /// `pinned`.
+    fn writers(at: usize, len: usize, pinned: bool, load_every: u64, stop: Arc<AtomicBool>, stores: Arc<AtomicU64>) -> Vec<std::thread::JoinHandle<()>> {
+        (0..4)
+            .map(|t| {
+                let (stop, stores) = (stop.clone(), stores.clone());
+                std::thread::spawn(move || {
+                    if pinned {
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                        // SAFETY: this thread.
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                            SetThreadAffinityMask(GetCurrentThread(), 1 << (2 + t * 2));
+                        }
+                    }
+                    let mut k: usize = t * 4096;
+                    let mut n = 0u64;
+                    let mut sum = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..4096 {
+                            k = (k + 64 * 97) % (len - 4);
+                            let p = (at + (k & !3)) as *mut u32;
+                            // SAFETY: inside the mapping the test holds for the writers' life.
+                            unsafe { p.write_volatile(n as u32) };
+                            if load_every != 0 && n.is_multiple_of(load_every) {
+                                // SAFETY: as above.
+                                sum = sum.wrapping_add(unsafe { p.read_volatile() });
+                            }
+                            n += 1;
+                        }
+                        stores.fetch_add(4096, Ordering::Relaxed);
+                    }
+                    std::hint::black_box(sum);
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a card with a resizable BAR; the game's version of this hung a PC (2026-12-01): one stage a process, and only when a hang is acceptable"]
+    fn upload_heap_under_load() {
+        let stage: u32 = std::env::var("VICTORY_ISOLATION_STAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        say(&format!("---- stage {stage} starts"));
+        let Some(device) = device() else {
+            say("no device");
+            return;
+        };
+        let mut gpu = Gpu::new(&device).expect("a queue");
+        say("making the mapped heap");
+        let up = make_heap(&device, D3D12_HEAP_TYPE_GPU_UPLOAD, FRONT).expect("a GPU upload heap");
+        let mut cpu: Option<ID3D12Resource> = None;
+        // SAFETY: a buffer over the whole heap; the out pointer is ours.
+        unsafe { device.CreatePlacedResource(&up, 0, &buffer_desc(FRONT), D3D12_RESOURCE_STATE_COMMON, None, &mut cpu) }.expect("a placed buffer");
+        let cpu = cpu.expect("a placed buffer");
+        let mut at = std::ptr::null_mut();
+        // SAFETY: our buffer, mapped whole while the test runs.
+        unsafe { cpu.Map(0, None, Some(&mut at)) }.expect("mapped");
+        say(&format!("mapped at {:#x}", at as usize));
+        let sink = committed(&device, D3D12_HEAP_TYPE_DEFAULT, FRONT + BACK, D3D12_RESOURCE_STATE_COMMON).expect("a sink");
+        let source = committed(&device, D3D12_HEAP_TYPE_UPLOAD, 1 << 20, D3D12_RESOURCE_STATE_GENERIC_READ).expect("a source");
+        // The card's buffer: the mapped buffer itself (1), or a reserved one over both heaps (2+).
+        let target = if stage == 1 {
+            cpu.clone()
+        } else {
+            say("making the back heap and the reserved buffer, mapping its tiles");
+            let own = make_heap(&device, D3D12_HEAP_TYPE_DEFAULT, BACK).expect("a default heap");
+            let len = FRONT - SKIP + BACK;
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a valid description; the out pointer is ours.
+            unsafe { device.CreateReservedResource(&buffer_desc(len), D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.expect("a reserved buffer");
+            let r = r.expect("a reserved buffer");
+            let (front_tiles, back_tiles) = (((FRONT - SKIP) / TILE) as u32, (BACK / TILE) as u32);
+            for (x, tiles, heap, offset) in [(0, front_tiles, &up, (SKIP / TILE) as u32), (front_tiles, back_tiles, &own, 0)] {
+                let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: 0, Z: 0, Subresource: 0 };
+                let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: tiles, Height: 1, Depth: 1 };
+                let flags = D3D12_TILE_RANGE_FLAG_NONE;
+                // SAFETY: one region and one range, inside the buffer and the heap.
+                unsafe {
+                    gpu.queue.UpdateTileMappings(&r, 1, Some(&coordinate), Some(&region), heap, 1, Some(&flags), Some(&offset), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE)
+                };
+            }
+            assert!(gpu.run(|_| {}), "the tile mappings were not done in 5 s");
+            std::mem::forget(own);
+            r
+        };
+        let span = if stage == 1 { FRONT } else { FRONT - SKIP + BACK };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stores = Arc::new(AtomicU64::new(0));
+        say(&format!("writers start (pinned and time-critical: {}, loads: {})", stage == 3, stage == 4));
+        let handles = writers(at as usize, FRONT as usize, stage == 3, if stage == 4 { 1000 } else { 0 }, stop.clone(), stores.clone());
+        let began = std::time::Instant::now();
+        let mut rounds = 0u64;
+        let mut ok = true;
+        while began.elapsed().as_secs() < SECONDS {
+            // The card reads all of it and writes into its first part and (2+) its back.
+            ok = gpu.run(|l| {
+                // SAFETY: an open list of ours; ranges inside the buffers.
+                unsafe {
+                    l.CopyBufferRegion(&sink, 0, &target, 0, span);
+                    l.CopyBufferRegion(&target, TILE, &source, 0, 1 << 20);
+                    if stage >= 2 {
+                        l.CopyBufferRegion(&target, FRONT - SKIP + TILE, &source, 0, 1 << 20);
+                    }
+                }
+            });
+            if !ok {
+                say(&format!("the card did not finish round {rounds} in 5 s"));
+                break;
+            }
+            rounds += 1;
+            if rounds.is_multiple_of(50) {
+                say(&format!("{rounds} rounds, {} M stores", stores.load(Ordering::Relaxed) >> 20));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            let _ = h.join();
+        }
+        say(&format!(
+            "---- stage {stage} done: {rounds} rounds in {:.1} s, {} M stores, card ok {ok}",
+            began.elapsed().as_secs_f64(),
+            stores.load(Ordering::Relaxed) >> 20
+        ));
+        // SAFETY: mapped above.
+        unsafe { cpu.Unmap(0, None) };
+    }
+}

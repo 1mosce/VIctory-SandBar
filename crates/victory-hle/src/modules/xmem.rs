@@ -413,6 +413,62 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let got = virtual_alloc_traced(base, size, kind, flags, protect);
+    // The title's calls into a reservation in the card's memory
+    // (`victory_gpu::cardpool`), told while that is new.
+    #[cfg(windows)]
+    if !base.is_null() && victory_gpu::cardpool::in_reservation(base as u64, size as u64) {
+        tracing::info!(
+            base = format_args!("{base:p}"),
+            size = format_args!("{size:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{protect:#x}"),
+            got = format_args!("{got:p}"),
+            front = victory_gpu::cardpool::in_front(base as u64, size as u64),
+            "card pools: the title's XMemVirtualAlloc there"
+        );
+    }
+    got
+}
+
+fn virtual_alloc_traced(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    // The title's split GPU reservation, its write-combined front in the
+    // card's own memory mapped for the CPU (`victory_gpu::cardpool`,
+    // `VICTORY_CARD_POOLS`): the front's address is the reservation's, and
+    // the rest is reserved right behind it, as the whole would have been.
+    // A try that loses a range to another thread's allocation is made
+    // again, a few times.
+    #[cfg(windows)]
+    for _ in 0..3 {
+        if !(base.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0) {
+            break;
+        }
+        let Some((at, lead, front)) = victory_gpu::cardpool::reserve(size as u64) else {
+            break;
+        };
+        // The PC part before the card's (if any) and the part behind it.
+        victory_gpu::cardpool::let_go_of_the_room_before();
+        let before = lead == 0 || XMemVirtualAlloc(at as *mut c_void, lead as usize, kind, flags, protect) as u64 == at;
+        let back_at = at + lead + front;
+        // (Nothing behind when the card part runs to the end.)
+        let behind = before
+            && (size == (lead + front) as usize
+                || XMemVirtualAlloc(back_at as *mut c_void, size - (lead + front) as usize, kind, flags, protect) as u64 == back_at);
+        if behind {
+            victory_gpu::cardpool::behind_reserved();
+            return at as *mut c_void;
+        }
+        // (A part before made when the part behind was not stays reserved,
+        // unused: let go behind `xmem`'s back, its books would be wrong.)
+        victory_gpu::cardpool::abandon();
+    }
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
@@ -643,6 +699,32 @@ pub struct BasicInformation {
 // only caller, wants graphics memory); remember the flags of
 // `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
 pub extern "system" fn XMemVirtualQuery(
+    process: HANDLE,
+    address: *const c_void,
+    out: *mut BasicInformation,
+) -> BOOL {
+    let got = virtual_query_traced(process, address, out);
+    #[cfg(windows)]
+    if victory_gpu::cardpool::in_reservation(address as u64, 1) {
+        // SAFETY: the title's out structure, as filled (or not) above.
+        let m = unsafe { out.cast::<MEMORY_BASIC_INFORMATION>().as_ref() };
+        tracing::info!(
+            address = format_args!("{address:p}"),
+            got,
+            base = format_args!("{:#x}", m.map_or(0, |m| m.BaseAddress as usize)),
+            allocation = format_args!("{:#x}", m.map_or(0, |m| m.AllocationBase as usize)),
+            region = format_args!("{:#x}", m.map_or(0, |m| m.RegionSize)),
+            state = format_args!("{:#x}", m.map_or(0, |m| m.State)),
+            protect = format_args!("{:#x}", m.map_or(0, |m| m.Protect)),
+            kind = format_args!("{:#x}", m.map_or(0, |m| m.Type)),
+            front = victory_gpu::cardpool::in_front(address as u64, 1),
+            "card pools: the title's XMemVirtualQuery there"
+        );
+    }
+    got
+}
+
+fn virtual_query_traced(
     process: HANDLE,
     address: *const c_void,
     out: *mut BasicInformation,
@@ -1759,6 +1841,51 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+/// Physical pages the title mapped into the front of a reservation in the
+/// card's memory (`victory_gpu::cardpool`): page number, the front's address
+/// it would have shown at. Their bytes are no longer what the front shows:
+/// what reaches them otherwise (DirectStorage writes by page, another mapping
+/// of the same pages) is told ([`front_pages_touched`]).
+#[cfg(windows)]
+static FRONT_PAGES: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Notes `n` pages mapped into the front at `address`.
+#[cfg(windows)]
+fn front_pages_noted(address: usize, n: usize, pages: *const usize) {
+    if pages.is_null() {
+        return;
+    }
+    let mut front = FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for i in 0..n {
+        // SAFETY: the title passes `n` pages.
+        front.insert(unsafe { *pages.add(i) }, address + i * PAGE);
+    }
+}
+
+/// Of `pages`, those mapped into a front: told as `what` (at most 64 lines).
+#[cfg(windows)]
+fn front_pages_touched(what: &str, pages: &[usize], bytes: usize, at: usize) {
+    if victory_gpu::cardpool::front().is_none() {
+        return;
+    }
+    let front = FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let hits: Vec<usize> = pages.iter().filter_map(|p| front.get(p).copied()).collect();
+    if hits.is_empty() {
+        return;
+    }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::info!(
+            hits = hits.len(),
+            of = pages.len(),
+            bytes,
+            at = format_args!("{at:#x}"),
+            front_at = format_args!("{:#x}", hits[0]),
+            "card pools: {what} into the front's physical pages (the front does not show them)"
+        );
+    }
+}
+
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
 /// memory, through a view of our own: the GPU side is told where the title
 /// sees them, so that what it copied there before they arrived (a texture
@@ -1767,6 +1894,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    #[cfg(windows)]
+    front_pages_touched("a DirectStorage write", pages, len, offset);
     if len == 0 {
         return;
     }
@@ -2103,7 +2232,27 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
+    // Into the front of a reservation in the card's memory
+    // (`victory_gpu::cardpool`): that is its memory already.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::in_front(address as u64, (n * PAGE) as u64) {
+        tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), "card pools: the title's XMemMapPhysicalPages into the front, left out");
+        front_pages_noted(address as usize, n, pages);
+        return address;
+    }
+    // The same pages mapped elsewhere too: told.
+    #[cfg(windows)]
+    if !pages.is_null() && victory_gpu::cardpool::front().is_some() {
+        // SAFETY: the title passes `n` pages.
+        let all = unsafe { std::slice::from_raw_parts(pages, n) };
+        front_pages_touched("XMemMapPhysicalPages (another mapping of them)", all, n * PAGE, address as usize);
+    }
+    let got = map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0);
+    #[cfg(windows)]
+    if victory_gpu::cardpool::in_reservation(address as u64, (n * PAGE) as u64) {
+        tracing::info!(address = format_args!("{address:p}"), size = format_args!("{:#x}", n * PAGE), got = format_args!("{got:p}"), "card pools: the title's XMemMapPhysicalPages behind the front");
+    }
+    got
 }
 
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
@@ -2196,6 +2345,29 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // Pages into the front of a reservation in the card's memory
+    // (`victory_gpu::cardpool`) are left out: it has its memory already.
+    #[cfg(windows)]
+    if victory_gpu::cardpool::front().is_some() {
+        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        let all: Vec<(*mut c_void, usize)> =
+            (0..n).map(|i| unsafe { (*addresses.add(i), if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
+        for &(a, p) in all.iter().filter(|&&(a, _)| victory_gpu::cardpool::in_front(a as u64, PAGE as u64)) {
+            FRONT_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(p, a as usize);
+        }
+        let kept: Vec<_> = all.iter().copied().filter(|&(a, _)| !victory_gpu::cardpool::in_front(a as u64, PAGE as u64)).collect();
+        if !pages.is_null() {
+            let kept_pages: Vec<usize> = kept.iter().map(|&(_, p)| p).collect();
+            front_pages_touched("XMemMapPhysicalPagesScatter (another mapping of them)", &kept_pages, kept.len() * PAGE, kept.first().map_or(0, |k| k.0 as usize));
+        }
+        if kept.len() < n {
+            if kept.is_empty() {
+                return 1;
+            }
+            let (a, p): (Vec<*mut c_void>, Vec<usize>) = kept.into_iter().unzip();
+            return XMemMapPhysicalPagesScatter(a.as_ptr(), a.len(), if pages.is_null() { std::ptr::null() } else { p.as_ptr() });
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -4043,6 +4215,28 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // A reservation whose front is the card's memory (`victory_gpu::cardpool`):
+    // the title splits its placeholder into its parts (and might join them).
+    // The front is no placeholder (the driver's mapping): nothing to split,
+    // done. The back is a placeholder of its own, reserved behind the front,
+    // so its part may already be whole: done too, if the host says so.
+    #[cfg(windows)]
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && victory_gpu::cardpool::in_reservation(address as u64, size as u64)
+    {
+        let front = victory_gpu::cardpool::in_front(address as u64, size as u64);
+        // SAFETY: the title's own arguments, on the back's placeholder.
+        let ok = front || unsafe { VirtualFree(address, size, kind) } != 0;
+        tracing::info!(
+            address = format_args!("{address:p}"),
+            size = format_args!("{size:#x}"),
+            kind = format_args!("{kind:#x}"),
+            front,
+            host_ok = ok,
+            "card pools: the title's VirtualFree there (a placeholder split or join): done"
+        );
+        return 1;
+    }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
     if ok != 0
@@ -4075,9 +4269,27 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
     // only (Windows refuses a value with them, and then the GPU change was
     // never noted). A change with GPU bits alone leaves the CPU's as it is.
     let cpu = protect & HOST_PROTECTION;
+    #[cfg(windows)]
+    let traced = victory_gpu::cardpool::in_reservation(address as u64, size as u64);
+    #[cfg(windows)]
+    if traced {
+        tracing::info!(
+            address = format_args!("{address:p}"),
+            size = format_args!("{size:#x}"),
+            protect = format_args!("{protect:#x}"),
+            cpu = format_args!("{cpu:#x}"),
+            front = victory_gpu::cardpool::in_front(address as u64, size as u64),
+            "card pools: the title's VirtualProtect there, asked"
+        );
+    }
     let ok = if cpu != 0 {
         // SAFETY: the title's own arguments, without the console's bits.
-        unsafe { VirtualProtect(address, size, cpu, old) }
+        let ok = unsafe { VirtualProtect(address, size, cpu, old) };
+        #[cfg(windows)]
+        if traced {
+            tracing::info!(address = format_args!("{address:p}"), ok, "card pools: the title's VirtualProtect there, done");
+        }
+        ok
     } else {
         if !old.is_null() {
             // SAFETY: plain data the query fills in.
@@ -4214,6 +4426,31 @@ pub extern "system" fn XMemGetWriteWatch(
     count: *mut usize,
     granularity: *mut u32,
 ) -> u32 {
+    let got = get_write_watch_traced(flags, base, size, addresses, count, granularity);
+    #[cfg(windows)]
+    if victory_gpu::cardpool::in_reservation(base as u64, size as u64) {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(
+                base = format_args!("{base:p}"),
+                size = format_args!("{size:#x}"),
+                got,
+                front = victory_gpu::cardpool::in_front(base as u64, size as u64),
+                "card pools: the title's XMemGetWriteWatch there"
+            );
+        }
+    }
+    got
+}
+
+fn get_write_watch_traced(
+    flags: u32,
+    base: *mut c_void,
+    size: usize,
+    addresses: *mut *mut c_void,
+    count: *mut usize,
+    granularity: *mut u32,
+) -> u32 {
     // SAFETY: the title's own arguments.
     unsafe {
         windows_sys::Win32::System::Memory::GetWriteWatch(
@@ -4229,7 +4466,12 @@ pub extern "system" fn XMemGetWriteWatch(
 
 pub extern "system" fn XMemResetWriteWatch(base: *mut c_void, size: usize) -> u32 {
     // SAFETY: the title's own arguments.
-    unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) }
+    let got = unsafe { windows_sys::Win32::System::Memory::ResetWriteWatch(base, size) };
+    #[cfg(windows)]
+    if victory_gpu::cardpool::in_reservation(base as u64, size as u64) {
+        tracing::info!(base = format_args!("{base:p}"), size = format_args!("{size:#x}"), got, "card pools: the title's XMemResetWriteWatch there");
+    }
+    got
 }
 
 pub(crate) fn module() -> HleModule {

@@ -29,6 +29,8 @@ mod capture;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
+pub mod cardpool;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod compose;
