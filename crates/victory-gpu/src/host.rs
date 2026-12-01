@@ -14720,6 +14720,36 @@ fn copy_mapped_now(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     if len == 0 {
         return;
     }
+    // Out of or into the card's memory (`crate::cardpool`): never through
+    // the kernel. That memory is the driver's mapping of the card's, ours
+    // and mapped whole, so a plain copy cannot fault there; a kernel copy to
+    // or from it is the suspect of stalls of every thread's address-space
+    // calls, 110-140 ms at a time, with the title's 1277 MiB pool there
+    // (the same heap left unused stalled nothing, 2026-12-01).
+    #[cfg(windows)]
+    if crate::cardpool::any() {
+        if crate::cardpool::holds(src as u64, len as u64) && !title_dst {
+            // SAFETY: the source lies whole in the card's memory (mapped);
+            // the destination is ours, as the caller says.
+            unsafe { std::ptr::copy(src, dst, len) };
+            return;
+        }
+        if title_dst && crate::cardpool::holds(dst as u64, len as u64) {
+            // The source (title memory, maybe unmapped in parts) through the
+            // kernel into a buffer of ours, then into the card's memory.
+            thread_local! {
+                static BETWEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            BETWEEN.with_borrow_mut(|between| {
+                between.resize(len, 0);
+                copy_mapped_now(between.as_mut_ptr(), src, len, false);
+                // SAFETY: the destination lies whole in the card's memory
+                // (mapped); `between` holds `len` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(between.as_ptr(), dst, len) };
+            });
+            return;
+        }
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -16388,6 +16418,13 @@ impl Meter {
                 [0, 1, 2].map(|i| crate::texture::DETILED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let [card_textures, card_dispatches, card_bytes, card_us, card_made, card_refused] =
                 std::array::from_fn::<f64, 6, _>(|i| crate::gpudetile::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [in_card, in_card_refused, in_card_detiled] =
+                [0, 1, 2].map(|i| crate::texture::CARD_TEXTURES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if in_card + in_card_refused + in_card_detiled > 0.0 {
+                tracing::info!(
+                    "textures in the card's memory per frame (crate::cardpool): {in_card:.1} made to be detiled on the card where                      they lie, {in_card_refused:.1} read on the PC after all, {in_card_detiled:.1} detiled on a writer's notice"
+                );
+            }
             let modes: Vec<String> = crate::texture::BY_MODE
                 .iter()
                 .enumerate()

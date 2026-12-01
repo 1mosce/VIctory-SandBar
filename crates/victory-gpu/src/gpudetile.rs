@@ -69,7 +69,7 @@ pub(crate) const CONSTANTS: usize = 22;
 /// (the tiled bytes, then the mask of held levels, then the pattern
 /// tables); root UAV: the linear buffer.
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0), SRV(t1)"
 cbuffer P : register(b0) {
     uint flags;       // bit 0: linear
     uint n;           // element bytes: 1, 2, 4, 8, 16
@@ -96,6 +96,9 @@ cbuffer P : register(b0) {
 };
 ByteAddressBuffer src : register(t0);
 RWByteAddressBuffer out_buf : register(u0);
+// The mask and the pattern tables: the staging buffer (`src` too, unless
+// the tiled bytes are read where they lie, in the card's memory).
+ByteAddressBuffer meta : register(t1);
 
 uint element(uint x, uint y, uint z) {
     uint s = (first + z) / slab;
@@ -108,9 +111,9 @@ uint element(uint x, uint y, uint z) {
     y += ty;
     uint row = ((y / bh) * (pitch / bw)) << log2;
     uint col = (x / bw) << log2;
-    uint py = src.Load(tables + 4u * (bw + (y % bh)));
-    uint pz = src.Load(tables + 4u * (bw + bh + inner));
-    uint px = src.Load(tables + 4u * (x % bw));
+    uint py = meta.Load(tables + 4u * (bw + (y % bh)));
+    uint pz = meta.Load(tables + 4u * (bw + bh + inner));
+    uint px = meta.Load(tables + 4u * (x % bw));
     return base + row + col + (py | pz) + px;
 }
 
@@ -119,7 +122,7 @@ uint element(uint x, uint y, uint z) {
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= columns || id.y >= height || id.z >= depth) return;
     uint at = dst + id.z * depth_pitch + id.y * row_pitch + id.x * max(n, 4u);
-    uint held = src.Load(mask_at);
+    uint held = meta.Load(mask_at);
     bool present = mip >= 32u || ((held >> mip) & 1u) != 0u;
     // Wide elements are contiguous. Work out their tiled address once.
     if (n == 16u) {
@@ -361,7 +364,10 @@ pub(crate) fn jobs(
 /// texture take it (a buffer is promoted to the copy source state by the
 /// copy itself). Leaves the list's compute root signature and pipeline
 /// set to the detiler's.
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
+/// `src`: where the card reads the tiled bytes (the staging buffer's
+/// address, or the texture's own memory in the card's memory, read in
+/// place); the mask and tables are read from `raw` (the staging buffer).
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, src: u64, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
@@ -369,8 +375,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12
         crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(1, src);
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(3, raw.GetGPUVirtualAddress());
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
@@ -566,7 +573,8 @@ mod tests {
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
         rig.run(|list| {
-            record(list, d, &upload, &linear, &jobs);
+            // SAFETY: a live buffer.
+            record(list, d, unsafe { upload.GetGPUVirtualAddress() }, &upload, &linear, &jobs);
             // SAFETY: an open list; the buffers outlive the run. The linear
             // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };

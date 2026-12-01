@@ -111,10 +111,171 @@ pub fn in_reservation(at: u64, len: u64) -> bool {
     lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo
 }
 
-/// Whether `[at, at + len)` touches the front of a reservation made so.
+/// Whether `[at, at + len)` touches the front of a reservation made so, or
+/// a whole allocation in the card's memory ([`allocate`]).
 pub fn in_front(at: u64, len: u64) -> bool {
     let (lo, hi) = (FRONT[0].load(Relaxed), FRONT[1].load(Relaxed));
-    lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo
+    (lo != 0 && at < hi && at.saturating_add(len.max(1)) > lo) || in_whole(at, len)
+}
+
+/// Writes into title memory in the card's memory, as told (`crate::arena`'s
+/// `wrote`, which every channel we see reaches: DirectStorage, file reads,
+/// remaps, Bink frames, our own copies and landings; and the card's own
+/// writes once a flight is done, `Shadow::copy_back_done`): a count per
+/// 64 KiB block, the latest notice's. What lies there cannot be watched (the
+/// driver's mapping takes no protection) and must not be read by the CPU
+/// (~540 ns a load): a texture there is detiled again on the card when its
+/// blocks' count is past the one it last saw ([`card_generation`]).
+static CARD_WRITES: Mutex<Option<std::collections::HashMap<u64, u64>>> = Mutex::new(None);
+static CARD_NOTICES: AtomicU64 = AtomicU64::new(0);
+
+/// `[at, at + len)` of title memory was written: if it lies in the card's
+/// memory, its blocks' count goes up.
+pub(crate) fn card_written(at: u64, len: u64) {
+    const BLOCK: u64 = 64 << 10;
+    if len == 0 || !in_front(at, len) {
+        return;
+    }
+    let n = CARD_NOTICES.fetch_add(1, Relaxed) + 1;
+    let mut writes = CARD_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = writes.get_or_insert_with(std::collections::HashMap::new);
+    for b in at / BLOCK..(at + len).div_ceil(BLOCK) {
+        writes.insert(b, n);
+    }
+}
+
+/// The latest write notice's count over `[at, at + len)` (0: none since the
+/// start); [`card_written`].
+pub(crate) fn card_generation(at: u64, len: u64) -> u64 {
+    const BLOCK: u64 = 64 << 10;
+    let writes = CARD_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    writes.as_ref().map_or(0, |w| (at / BLOCK..(at + len.max(1)).div_ceil(BLOCK)).filter_map(|b| w.get(&b)).copied().max().unwrap_or(0))
+}
+
+/// Whether `[at, at + len)` lies whole in the card's memory (a front or a
+/// whole allocation): ours, mapped whole for as long as the process runs.
+pub(crate) fn holds(at: u64, len: u64) -> bool {
+    let (lo, hi) = (FRONT[0].load(Relaxed), FRONT[1].load(Relaxed));
+    if lo != 0 && at >= lo && at.saturating_add(len) <= hi {
+        return true;
+    }
+    in_whole(at, len) && WHOLES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| at >= w.base && at + len <= w.base + w.len)
+}
+
+/// Whether any title memory is in the card's memory mapped for the CPU (a
+/// front or a whole allocation): the title's stores there must be seen by
+/// the card when it is given work (`crate::queue`'s fence).
+pub fn any() -> bool {
+    front().is_some() || WHOLE_SPAN[0].load(Relaxed) != 0
+}
+
+/// The title's allocations made whole in the card's memory mapped for the
+/// CPU ([`allocate`]): their addresses, the heap and a buffer over each.
+struct Whole {
+    base: u64,
+    len: u64,
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+}
+
+static WHOLES: Mutex<Vec<Whole>> = Mutex::new(Vec::new());
+/// The lowest start and highest end of [`WHOLES`], for asking without the
+/// lock (0: none).
+static WHOLE_SPAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn in_whole(at: u64, len: u64) -> bool {
+    let (lo, hi) = (WHOLE_SPAN[0].load(Relaxed), WHOLE_SPAN[1].load(Relaxed));
+    if lo == 0 || at >= hi || at.saturating_add(len.max(1)) <= lo {
+        return false;
+    }
+    let end = at.saturating_add(len.max(1));
+    WHOLES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| at < w.base + w.len && end > w.base)
+}
+
+/// A test (`VICTORY_CARD_DUMMY_MB=<MiB>`, off by default): a heap of that
+/// size in the card's memory mapped for the CPU, made once (at the title's
+/// first committed allocation, the device being there) and never used. Does
+/// such a mapping alone slow the process's address-space calls? With the
+/// title's 1277 MiB pool in the card's memory every thread stalled 110-140
+/// ms at a time, even with 1.8 GB of the budget free (2026-12-01).
+fn dummy() {
+    static MADE: std::sync::OnceLock<Option<(ID3D12Heap, ID3D12Resource)>> = std::sync::OnceLock::new();
+    let Some(mib) = std::env::var("VICTORY_CARD_DUMMY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0) else {
+        return;
+    };
+    if MADE.get().is_some() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    MADE.get_or_init(|| match front_heap(&host.device, mib << 20) {
+        Ok((heap, buffer, at)) => {
+            tracing::info!(at = format_args!("{at:#x}"), mib, "card pools: a heap in the card's memory mapped for the CPU, never used (VICTORY_CARD_DUMMY_MB)");
+            Some((heap, buffer))
+        }
+        Err(e) => {
+            tracing::warn!(%e, mib, "card pools: no dummy heap (VICTORY_CARD_DUMMY_MB)");
+            None
+        }
+    });
+}
+
+/// Sizes of the title's committed write-combined allocations made whole in
+/// the card's memory (`VICTORY_CARD_WC_POOL=<MiB>[,<MiB>..]`, off by
+/// default). The title's 1277 MiB GPU pool (kind 0x20003000, protect 0x2404,
+/// asked once at load with no address): its CPU writes, ~200 copies a frame
+/// landed back out of it and the guards over it go; the title's own reads
+/// there (600-860 a frame, measured 2026-12-01) cost ~540 ns each. All of it
+/// in the card's memory at once: a heap's CPU mapping is the driver's to
+/// place, so it cannot grow later at the title's addresses.
+fn asked_wholes() -> &'static [u64] {
+    static ASKED: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WC_POOL")
+            .ok()
+            .map(|v| v.split(',').filter_map(|m| m.trim().parse::<u64>().ok()).map(|m| m << 20).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// The title asks for a committed allocation of `size` bytes, protection
+/// `protect`, with no address: if it is one asked for
+/// (`VICTORY_CARD_WC_POOL`) and write-combined, it is made in the card's
+/// memory mapped for the CPU and its address is returned (`None`: made as
+/// always). Zeroed, as committed memory is.
+pub fn allocate(size: u64, protect: u32) -> Option<u64> {
+    dummy();
+    let mib = size.div_ceil(1 << 20) << 20;
+    if !asked_wholes().contains(&mib) || protect & 0x400 == 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let (heap, buffer, at) = match front_heap(&host.device, size.next_multiple_of(64 << 10)) {
+        Ok(made) => made,
+        Err(e) => {
+            tracing::warn!(%e, size, "card pools: no heap in the card's memory for a whole allocation; made as always (VICTORY_CARD_WC_POOL)");
+            return None;
+        }
+    };
+    if at + size > TOP {
+        tracing::warn!(at = format_args!("{at:#x}"), size, "card pools: the card's memory is mapped above the title's window; made as always (VICTORY_CARD_WC_POOL)");
+        return None;
+    }
+    crate::host::name(&buffer, || format!("title allocation {at:#x}+{size:#x} in the card's memory, mapped"));
+    let mut wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
+    wholes.push(Whole { base: at, len: size, heap, buffer });
+    let lo = wholes.iter().map(|w| w.base).min().unwrap_or(0);
+    let hi = wholes.iter().map(|w| w.base + w.len).max().unwrap_or(0);
+    WHOLE_SPAN[1].store(hi, Relaxed);
+    WHOLE_SPAN[0].store(lo, Relaxed);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        size = format_args!("{size:#x}"),
+        protect = format_args!("{protect:#x}"),
+        "card pools: the title's allocation made whole in the card's memory mapped for the CPU (VICTORY_CARD_WC_POOL)"
+    );
+    Some(at)
 }
 
 /// The front's title addresses, if a reservation was made so.
@@ -258,6 +419,20 @@ fn free(at: u64, len: u64) -> bool {
     asked && q.State == MEM_FREE && q.BaseAddress as u64 + q.RegionSize as u64 >= at + len
 }
 
+/// Gives `object` (a heap or committed resource) residency `priority`;
+/// said once if the system refuses (nothing else changes).
+pub(crate) fn set_priority(device: &ID3D12Device, object: &impl windows::core::Interface, priority: D3D12_RESIDENCY_PRIORITY) {
+    use windows::core::Interface;
+    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: a live heap or resource of the device's, one object and one priority.
+    if let Err(e) = unsafe { device.SetResidencyPriority(1, &Some(object), &priority) } {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(%e, priority = priority.0, "card pools: a residency priority was refused"));
+    }
+}
+
 fn make_heap(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, size: u64) -> windows::core::Result<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
@@ -290,6 +465,12 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
 /// over all of it, and the title address it is mapped at.
 fn front_heap(device: &ID3D12Device, size: u64) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, u64)> {
     let heap = make_heap(device, D3D12_HEAP_TYPE_GPU_UPLOAD, size)?;
+    // Kept on the card before anything else: near the budget the system
+    // moves allocations, and moving one the CPU has mapped stalled the whole
+    // process 110-140 ms at a time, every thread and the title's own mapping
+    // calls (timeline-wcpool, 2026-12-01). No flag pins such a heap; the
+    // residency priority is the only lever an application has.
+    set_priority(device, &heap, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: a buffer over the whole heap; the out pointer is ours.
     unsafe { device.CreatePlacedResource(&heap, 0, &buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)? };
@@ -375,6 +556,14 @@ pub(crate) fn lead_buffer(size: u64) -> Option<ID3D12Resource> {
 /// front heap's buffer, at the title memory's place in it (a copy in place,
 /// `crate::shadow`'s: the title's bytes are the card's).
 pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Placed> {
+    if in_whole(start, len) {
+        let wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
+        let w = wholes.iter().find(|w| start >= w.base && start + len.max(1) <= w.base + w.len)?;
+        let bias = start - w.base;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { w.buffer.GetGPUVirtualAddress() } + bias;
+        return Some(crate::inplace::Placed { buffer: w.buffer.clone(), heap: w.heap.clone(), gpu, bias, keep: None });
+    }
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.as_ref()?;
     if start < pool.base || start + len.max(1) > pool.base + pool.front {

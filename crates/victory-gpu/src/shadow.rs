@@ -52,6 +52,12 @@ pub(crate) struct Shadow {
     /// What is refreshed or declared written here goes to it, cut to its
     /// range; the front has nothing to copy either way.
     parts: Vec<Arc<Shadow>>,
+    /// A copy over title memory in the card's memory (`crate::cardpool`;
+    /// such memory takes no write watch or guard, and a CPU load there is
+    /// ~540 ns): the writers' notices' count when it was last copied whole
+    /// (`u64::MAX`: never). An unwatched refresh copies nothing while the
+    /// count stands (`cardpool::card_generation`).
+    card_seen: AtomicU64,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -6093,6 +6099,7 @@ impl Shadow {
             before_me: Mutex::default(),
             taken_over: Default::default(),
             parts: Vec::new(),
+            card_seen: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -6231,7 +6238,13 @@ impl Shadow {
             // a later submission that reads these title bytes waits for the
             // flight instead of reading ahead of the card's writes. Nothing
             // is snapshotted or landed for it (`writing`, the landing skip).
-            if crate::inplace::land_level() > 0 {
+            // In the card's memory too (`crate::cardpool`): its textures are
+            // detiled again once the flight is done (`copy_back_done`).
+            #[cfg(windows)]
+            let card = crate::cardpool::in_front(address, len);
+            #[cfg(not(windows))]
+            let card = false;
+            if crate::inplace::land_level() > 0 || card {
                 let len = len.min(self.left(address));
                 if len != 0 {
                     self.written.store(true, Ordering::Relaxed);
@@ -6711,6 +6724,12 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::facewatch::landed(self.face_side(), ranges);
         if self.place.is_some() {
+            // The card wrote these title bytes in its own memory: textures
+            // there are told (`crate::cardpool::card_written`).
+            #[cfg(windows)]
+            for &(from, to) in ranges {
+                crate::cardpool::card_written(from as u64, to.saturating_sub(from) as u64);
+            }
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7395,6 +7414,24 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        // Over the card's memory: copied (whole, once) only when a writer's
+        // notice came since; else nothing is new. 10 such copies a frame,
+        // 13 MB read there at ~4 ms each, none changed (run wcpool-copies,
+        // 2026-12-01).
+        #[cfg(windows)]
+        if crate::cardpool::in_front(self.start, self.len) {
+            let now = crate::cardpool::card_generation(self.start, self.len);
+            let seen = self.card_seen.load(Ordering::Relaxed);
+            if seen != u64::MAX && now <= seen {
+                return 0;
+            }
+            self.card_seen.store(now, Ordering::Relaxed);
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            #[cfg(windows)]
+            crate::copycount::copy_reason("unwatched, whole, after a notice");
+            self.copy(start, end);
+            return end - start;
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(windows)]

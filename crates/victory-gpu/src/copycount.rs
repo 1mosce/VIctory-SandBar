@@ -27,7 +27,8 @@ pub fn copies_on() -> bool {
 /// `at` lies in.
 fn part_of(at: u64) -> &'static str {
     let Some((front, front_end)) = crate::cardpool::front().filter(|_| crate::cardpool::in_reservation(at, 1)) else {
-        return "-";
+        // A whole allocation in the card's memory (`VICTORY_CARD_WC_POOL`).
+        return if crate::cardpool::in_front(at, 1) { "CARD" } else { "-" };
     };
     match at {
         _ if at < front => "before",

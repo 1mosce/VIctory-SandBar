@@ -2820,7 +2820,26 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        // A destination in the card's memory (`victory_gpu::cardpool`): read
+        // into a buffer of ours, then copied in. A file read straight into
+        // the driver's mapping of the card's memory makes the kernel do I/O
+        // to device memory, a suspect of stalls of the whole process's
+        // address-space calls (2026-12-01).
+        #[cfg(windows)]
+        let in_card = victory_gpu::cardpool::in_front(request.destination as u64, len as u64);
+        #[cfg(not(windows))]
+        let in_card = false;
+        let filled = if in_card {
+            let mut between = vec![0u8; len];
+            let got = fill(&mut between);
+            if let Ok(n) = got {
+                let n = n.min(len);
+                out[..n].copy_from_slice(&between[..n]);
+            }
+            got.map(drop)
+        } else {
+            fill(out).map(drop)
+        };
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).

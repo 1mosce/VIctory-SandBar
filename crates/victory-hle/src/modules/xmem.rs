@@ -473,6 +473,16 @@ fn virtual_alloc_traced(
         // unused: let go behind `xmem`'s back, its books would be wrong.)
         victory_gpu::cardpool::abandon();
     }
+    // A committed write-combined allocation asked for whole in the card's
+    // memory mapped for the CPU (`victory_gpu::cardpool::allocate`,
+    // `VICTORY_CARD_WC_POOL`).
+    #[cfg(windows)]
+    if base.is_null()
+        && kind & MEM_COMMIT != 0
+        && let Some(at) = victory_gpu::cardpool::allocate(size as u64, protect)
+    {
+        return at as *mut c_void;
+    }
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);

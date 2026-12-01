@@ -787,7 +787,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // What the title's CPU stored into the card's memory mapped for it
     // (`crate::cardpool`, write-combined) is out before its lists run.
     #[cfg(windows)]
-    if crate::cardpool::front().is_some() {
+    if crate::cardpool::any() {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
     if lists.is_null() {
