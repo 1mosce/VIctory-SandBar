@@ -14942,6 +14942,8 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 
 /// [`read`] of memory the host has mapped, or has not.
 fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // (Landing on demand: the kernel's read does not fault.)
+    crate::land::lazy::settle(src as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -14983,6 +14985,8 @@ fn direct_writes() -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    // (Landing on demand: the kernel's write does not fault.)
+    crate::land::lazy::settle(dst as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::watch::materialize(dst as usize, len);

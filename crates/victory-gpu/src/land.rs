@@ -135,6 +135,7 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 pub(crate) fn log(frames: f64) {
     crate::inplace::land_log(frames);
     reads::log(frames);
+    lazy::log(frames);
     leave::log(frames);
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
@@ -663,6 +664,33 @@ unsafe fn piece_at(
                 differing[(title + from) / PAGE - base] = true;
             }
         });
+        // Landing on demand (`VICTORY_LAND_ON_FAULT=1`, [`lazy`]): the pages
+        // that may wait keep the card's bytes and go in at their first touch;
+        // noted as landed all the same, so that the other copies of them
+        // refresh (and that refresh puts them in first).
+        if lazy::on() && differing.iter().any(|&d| d) && crate::inplace::shown_elsewhere(title, title + end).is_empty() {
+            lazy::install();
+            let mut waiting: Vec<(usize, *const u8, *mut u8, usize)> = Vec::new();
+            for_pages(title, parts, |from, n| {
+                let i = (title + from) / PAGE - base;
+                if differing[i] && lazy::may_wait(base + i) {
+                    // SAFETY: the caller's.
+                    waiting.push((title + from, unsafe { now.add(from) }, unsafe { held.add(from) }, n));
+                }
+            });
+            // SAFETY: the caller's.
+            let waits = unsafe { lazy::keep_piece(&waiting) };
+            let block = title / BLOCK * (BLOCK / PAGE);
+            for (i, d) in differing.iter_mut().enumerate() {
+                let page = base + i;
+                if *d && page >= block && page - block < BLOCK / PAGE && waits & (1 << (page - block)) != 0 {
+                    *d = false;
+                    let at = page * PAGE;
+                    let (from, to) = (at.max(title), (at + PAGE).min(title + end));
+                    notes.direct.push((from, to - from));
+                }
+            }
+        }
         let Some(first) = differing.iter().position(|&d| d) else {
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
             counted(title, parts, take, false, copy, 0, 0);
@@ -674,6 +702,8 @@ unsafe fn piece_at(
         if reads::on() {
             reads::again(from, to - from);
         }
+        // (Bytes an earlier landing left waiting there go in first.)
+        lazy::settle(from, to - from);
         crate::watch::landing_open_guards(from, to - from);
         notes.direct.push((from, to - from));
         spent(stat::NOTES, opening);
@@ -792,6 +822,7 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
     }
 }
 
+pub(crate) mod lazy;
 pub(crate) mod leave;
 mod reads;
 #[cfg(test)]
