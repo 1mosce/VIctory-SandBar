@@ -600,13 +600,12 @@ pub(crate) fn tell_watch() {
             // found: the block whole, as before.
             let mut parts = taken_parts(base, block);
             if !slots.is_null() {
-                let first = block * SLOTS_A_BLOCK;
-                for i in 0..SLOTS_A_BLOCK.min(count.saturating_sub(first)) {
-                    // SAFETY: the table is leaked, `count` slots long.
-                    if unsafe { (*slots.add(first + i)).load(Acquire) } != 0 {
-                        parts |= 1 << ((i * SLOT) / PART);
-                    }
-                }
+                parts |= parts_of_slots(block, count, |slot| {
+                    // SAFETY: the table is leaked, `count` slots long, and
+                    // `slot` is below `count`.
+                    let state = unsafe { (*slots.add(slot)).load(Acquire) };
+                    state != 0
+                });
             }
             if parts_told() && parts != 0 {
                 crate::watch::written_beside_parts(base + block * BLOCK, parts);
@@ -621,6 +620,24 @@ pub(crate) fn tell_watch() {
 
 /// The 4 KiB parts of a block.
 const PART: usize = 4 << 10;
+
+/// The bit of the 4 KiB part of its block slot `i` of the block lies in.
+fn part_of(i: usize) -> u16 {
+    1 << ((i * SLOT) / PART)
+}
+
+/// The 4 KiB parts of `block` of a heap of `count` slots whose slots are
+/// `written` (by slot number): a bit each ([`tell_watch`]).
+fn parts_of_slots(block: usize, count: usize, written: impl Fn(usize) -> bool) -> u16 {
+    let first = block * SLOTS_A_BLOCK;
+    let mut parts = 0;
+    for i in 0..SLOTS_A_BLOCK.min(count.saturating_sub(first)) {
+        if written(first + i) {
+            parts |= part_of(i);
+        }
+    }
+    parts
+}
 
 /// Whether the hooks tell the watch the 4 KiB parts they wrote, so a copy
 /// over the heap takes those, not the block (`VICTORY_HEAP_HOOKS_PARTS=0`:
@@ -637,7 +654,16 @@ fn parts_told() -> bool {
 static PARTS_TAKEN: std::sync::Mutex<(usize, Vec<u16>)> = std::sync::Mutex::new((0, Vec::new()));
 
 fn parts_seen(start: usize, block: usize, parts: u16) {
-    let mut t = PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    note_parts(&mut PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner()), start, block, parts);
+}
+
+fn taken_parts(start: usize, block: usize) -> u16 {
+    take_parts(&mut PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner()), start, block)
+}
+
+/// [`parts_seen`] in `t` (the heap's start, a mask per block): another
+/// heap's start forgets the masks kept.
+fn note_parts(t: &mut (usize, Vec<u16>), start: usize, block: usize, parts: u16) {
     if t.0 != start {
         *t = (start, Vec::new());
     }
@@ -647,8 +673,8 @@ fn parts_seen(start: usize, block: usize, parts: u16) {
     t.1[block] |= parts;
 }
 
-fn taken_parts(start: usize, block: usize) -> u16 {
-    let mut t = PARTS_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+/// [`taken_parts`] from `t`: the block's mask, cleared; 0 for another heap.
+fn take_parts(t: &mut (usize, Vec<u16>), start: usize, block: usize) -> u16 {
     if t.0 != start {
         return 0;
     }
@@ -714,7 +740,7 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             // (Kept for `tell_watch`, which may come after: the 4 KiB part
             // this slot lies in was written.)
             if state != 0 {
-                parts_seen(t.start, block, 1 << ((i * SLOT) / PART));
+                parts_seen(t.start, block, part_of(i));
             }
             seen[usize::from(state.min(3))] += 1;
             if state != RECORD {
@@ -1330,5 +1356,61 @@ mod tests {
             assert_eq!(take(start as u64).unwrap(), []);
         }
         drop(memory);
+    }
+
+    /// A slot's 4 KiB part: 128 slots of 32 bytes each, 16 parts a block.
+    #[test]
+    fn a_slot_lies_in_the_4_kib_part_its_bytes_do() {
+        assert_eq!(part_of(0), 1);
+        assert_eq!(part_of(PART / SLOT - 1), 1);
+        assert_eq!(part_of(PART / SLOT), 1 << 1);
+        assert_eq!(part_of(SLOTS_A_BLOCK - 1), 1 << 15);
+        assert_eq!(BLOCK / PART, u16::BITS as usize, "a bit for each part of a block");
+    }
+
+    /// The parts told to the watch are those of the block's written slots,
+    /// and never ask about a slot past the heap's end.
+    #[test]
+    fn the_parts_told_are_those_of_the_written_slots() {
+        let count = 3 * SLOTS_A_BLOCK;
+        let written = |slots: &'static [usize]| move |slot: usize| slots.contains(&slot);
+        assert_eq!(parts_of_slots(0, count, |_| false), 0);
+        assert_eq!(parts_of_slots(0, count, |_| true), u16::MAX);
+        assert_eq!(parts_of_slots(0, count, written(&[5, 130, SLOTS_A_BLOCK - 1])), 1 | 1 << 1 | 1 << 15);
+        // another block's slots count from its own first
+        assert_eq!(parts_of_slots(1, count, written(&[5, 2 * SLOTS_A_BLOCK - 1])), 1 << 15);
+        assert_eq!(parts_of_slots(1, count, written(&[SLOTS_A_BLOCK, SLOTS_A_BLOCK + 1000])), 1 | 1 << 7);
+        // the heap ends 200 slots into its second block: only those are asked
+        let count = SLOTS_A_BLOCK + 200;
+        let below = |slot: usize| {
+            assert!(slot < count, "slot {slot} past the heap's end");
+            true
+        };
+        assert_eq!(parts_of_slots(1, count, below), 0b11);
+        assert_eq!(parts_of_slots(2, count, below), 0, "a block past the end");
+    }
+
+    /// What a round of the sync took is kept per block of the heap at its
+    /// start, taken once, and forgotten when another heap is noted.
+    #[test]
+    fn parts_taken_by_the_sync_are_kept_for_the_watch_once() {
+        let (a, b) = (0x7_3000_0000usize, 0x7_4000_0000usize);
+        let mut t = (0, Vec::new());
+        assert_eq!(take_parts(&mut t, a, 0), 0, "nothing noted");
+        note_parts(&mut t, a, 3, 1);
+        note_parts(&mut t, a, 3, 1 << 2);
+        note_parts(&mut t, a, 0, 1 << 15);
+        assert_eq!(take_parts(&mut t, a, 3), 0b101);
+        assert_eq!(take_parts(&mut t, a, 3), 0, "taken once");
+        assert_eq!(take_parts(&mut t, a, 10), 0, "a block never noted");
+        // another heap's question leaves them
+        assert_eq!(take_parts(&mut t, b, 0), 0);
+        assert_eq!(take_parts(&mut t, a, 0), 1 << 15);
+        // another heap noted: the first one's are gone
+        note_parts(&mut t, a, 1, 1);
+        note_parts(&mut t, b, 2, 1 << 4);
+        assert_eq!(take_parts(&mut t, a, 1), 0);
+        assert_eq!(take_parts(&mut t, b, 1), 0);
+        assert_eq!(take_parts(&mut t, b, 2), 1 << 4);
     }
 }
