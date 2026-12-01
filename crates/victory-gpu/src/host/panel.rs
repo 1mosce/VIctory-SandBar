@@ -1,14 +1,17 @@
 //! The run's numbers on the picture, in every build (`VICTORY_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
 //! has the focus; the time spent recording is counted in diagnostics builds
-//! only): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
+//! only): a slim box of names and numbers in the upper left corner of what
+//! is shown, so that a screenshot carries them, with what it costs itself on
+//! the submitting thread. Made again twice a second from the counters of
 //! the frame-rate line, memory and textures; a frame itself only copies the
 //! box out of a buffer in the card's memory. Copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
+//!
+//! Drawn as the settings menu is (`font.rs`): anti-aliased text in the colours
+//! of its theme, scaled by the picture's height. The start's notice and the
+//! advisor (F2), at the top in the middle, are drawn the same way.
 
 use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,27 +22,23 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::font::{colours, glyph};
+use super::font::{Canvas, Face, Rgb, border, bpp, layout_scale, s, shadow, text_px, theme, ui_scale};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
-/// A character's dots, and with the space beside and below it.
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-/// Characters in a line, lines, and the box's rim in dots.
+/// The longest line of the PC's parts, in characters (`specs.rs` cuts them to it).
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
-const RIM: u32 = 3;
 
-/// Graphs under the text (FPS, the game's CPU, its memory, the card's
-/// memory): each [`GRAPH`] dots high with [`GRAPH_GAP`] below, one sample a
-/// dot across the box, the newest on the right (two minutes at [`EVERY`]).
-const GRAPHS: u32 = 4;
-const GRAPH: u32 = 16;
-const GRAPH_GAP: u32 = 3;
-const HISTORY: usize = (COLUMNS * CELL.0) as usize;
+/// Graphs under the rows (FPS, the game's CPU, its memory, the card's
+/// memory), the newest sample on the right: [`HISTORY`] samples across each
+/// (two minutes at [`EVERY`]).
+const GRAPHS: usize = 4;
+const HISTORY: usize = 240;
+/// What each graph shows, written in its corner.
+const GRAPH_NAMES: [&str; GRAPHS] = ["FPS/60", "CPU", "RAM/PC", "VRAM"];
+const GRAPH_COLOURS: [Rgb; GRAPHS] = [theme::CYAN, theme::PINK, theme::AMBER, theme::MINT];
 
 /// The texts are put into one of these in turn: the card reads the others,
 /// at most half a second old.
@@ -109,20 +108,41 @@ fn flush_pressed() -> Option<u8> {
     (process == std::process::id()).then_some(kind)
 }
 
-/// A box's characters in a line, and lines.
+/// Which box: the stats panel, the start's notice (its longest line in characters, and its
+/// lines), or the advisor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Shape {
-    columns: u32,
-    lines: u32,
-    /// Graphs under the lines ([`GRAPHS`]).
-    graphs: u32,
+enum Kind {
+    Stats,
+    Notice(u32, u32),
+    Advisor,
 }
 
-/// The numbers panel's box.
-const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
-/// The most lines the panel's parts make together: its buffers are that big.
-const MOST_LINES: u32 = 20;
-const BIGGEST: Shape = Shape { columns: COLUMNS, lines: MOST_LINES, graphs: GRAPHS };
+/// The stats panel's width at 100%, and the most rows it shows (every part on): rows of a
+/// name and a number, rows of smaller text, and lines between parts.
+const STATS_WIDTH: u32 = 264;
+const STATS_MOST: (u32, u32, u32) = (20, 6, 7);
+
+/// The biggest picture of a box of `kind` at `pct` percent, in pixels: its buffers are that
+/// big, and what is drawn of it may be less high.
+fn box_size(kind: Kind, pct: u32) -> (u32, u32) {
+    let lp = layout_scale(pct);
+    match kind {
+        Kind::Stats => {
+            let m = stats_measures(pct);
+            let (rows, small, dividers) = STATS_MOST;
+            let graphs = m.divider + GRAPHS as u32 * (m.graph + m.graph_gap) - m.graph_gap;
+            (m.width, m.top + rows * m.step + small * m.small_step + dividers * m.divider + graphs + m.bottom)
+        }
+        Kind::Notice(columns, lines) => {
+            let (_, top, _, step) = notice_measures(pct);
+            (s((columns.max(20) * 9 + 28).min(560), lp), top + lines.max(1) * step + s(6, lp))
+        }
+        Kind::Advisor => {
+            let (_, top, _, step) = advisor_measures(pct);
+            (s(610, lp), top + (ADVICE_LINES + FIRST_START.len()) as u32 * step + s(6, lp))
+        }
+    }
+}
 
 /// Which parts the panel shows: F1's STATS PANEL page, read at each text (its
 /// rows change these at once).
@@ -156,82 +176,6 @@ fn parts() -> Parts {
         cost: on("VICTORY_PANEL_COST", false),
         graphs: on("VICTORY_PANEL_GRAPHS", true),
     }
-}
-
-/// The box's size in pixels, a dot being `scale` of them each way.
-const fn size(shape: Shape, scale: u32) -> (u32, u32) {
-    (
-        (shape.columns * CELL.0 + 2 * RIM) * scale,
-        (shape.lines * CELL.1 + shape.graphs * (GRAPH + GRAPH_GAP) + 2 * RIM) * scale,
-    )
-}
-
-/// Pixels to a dot for a picture that high: a 720-line screenshot of it
-/// shows one and a third.
-fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
-}
-
-/// Whether a dot of the picture of `lines` and `graphs` is white.
-fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
-    };
-    if let Some(below) = y.checked_sub(shape.lines * CELL.1) {
-        return graph_lit(graphs, shape, x, below);
-    }
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
-}
-
-/// Whether a dot `below` the lines, `x` across, is white: a bar as high as
-/// the sample in its column (0 to 1 of the graph's scale), and a dotted line
-/// at the bottom of each graph.
-fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
-    let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
-    let width = shape.columns * CELL.0;
-    if i >= shape.graphs as usize || within >= GRAPH || x >= width {
-        return false;
-    }
-    if within == GRAPH - 1 {
-        return x.is_multiple_of(2);
-    }
-    let Some(samples) = graphs.get(i) else {
-        return false;
-    };
-    // The newest on the right.
-    let back = (width - 1 - x) as usize;
-    let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else {
-        return false;
-    };
-    let high = (value.clamp(0.0, 1.0) * (GRAPH - 1) as f32).round() as u32;
-    within + high >= GRAPH - 1
-}
-
-/// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(shape, scale);
-    let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
-    }
-    out
 }
 
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
@@ -337,118 +281,413 @@ struct Pc {
     commit_left: u64,
 }
 
-/// The lines of [`Pc`].
-fn pc_lines(pc: Pc) -> [String; 2] {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    [
-        format!("CPU GAME {:.0}%  PC {:.0}%", pc.cpu_game, pc.cpu_pc),
-        format!("FREE RAM {:.1}/{:.0} GB  COMMIT LEFT {:.1}", gb(pc.free), gb(pc.total), gb(pc.commit_left)),
-    ]
+/// A row of the stats panel.
+#[derive(Clone, Debug, PartialEq)]
+enum StatRow {
+    /// A name on the left and its number on the right, in `color`; `small`: in the smaller
+    /// text of what matters less.
+    Metric { label: String, value: String, color: Rgb, bold: bool, small: bool },
+    /// A whole line of small text (the PC's parts).
+    Line(String),
+    /// A line between two parts.
+    Divider,
 }
 
-/// The line that names the graphs, top to bottom.
-const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
+fn metric(label: &str, value: String, color: Rgb) -> StatRow {
+    StatRow::Metric { label: label.to_owned(), value, color, bold: false, small: false }
+}
 
-/// Show the applied mode and, when the backend reports it, the last present count.
-fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+/// The frame generation row: the applied mode and, when the backend reports it, the frames
+/// shown with the last present count.
+fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> StatRow {
     use crate::streamline::FramegenReading;
-    match reading {
-        FramegenReading::Off => "FRAME GEN OFF".to_owned(),
-        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
-        FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
-        }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
-    }
+    let (label, value, color) = match reading {
+        FramegenReading::Off => ("FRAME GEN".to_owned(), "OFF".to_owned(), theme::MUTED),
+        FramegenReading::Dlss(None) => ("FRAME GEN".to_owned(), "WAITING FOR PRESENT".to_owned(), theme::AMBER),
+        FramegenReading::Dlss(Some(per)) => (format!("FRAME GEN {per}X"), format!("SHOWN {:.1} FPS", fps * f64::from(per)), theme::MINT),
+        FramegenReading::Fsr => ("FSR 3 FRAME GEN".to_owned(), "TARGET 2X".to_owned(), theme::MINT),
+    };
+    StatRow::Metric { label, value, color, bold: true, small: false }
 }
 
-/// The upscaling line: DLSS's mode and preset, or that the title's own
+/// The upscaling row: DLSS's mode and preset, or that the title's own
 /// upscaling runs.
-fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
+fn upscaler(dlss: Option<(&str, Option<char>)>) -> StatRow {
     match dlss {
-        Some((mode, Some(preset))) => format!("DLSS {mode}  PRESET {preset}").to_uppercase(),
-        Some((mode, None)) => format!("DLSS {mode}").to_uppercase(),
-        None => "DLSS OFF  THE TITLE UPSCALES".to_owned(),
+        Some((mode, Some(preset))) => metric("DLSS", format!("{mode}  PRESET {preset}").to_uppercase(), theme::CYAN),
+        Some((mode, None)) => metric("DLSS", mode.to_uppercase(), theme::CYAN),
+        None => metric("DLSS", "OFF  THE TITLE UPSCALES".to_owned(), theme::MUTED),
     }
 }
 
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds,
-/// `output` the picture's size.
-#[allow(clippy::too_many_arguments)]
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Vec<String> {
+/// What a text is made from, beside [`Counters`] per frame (`c`): `ms` a frame's time,
+/// `worst` the longest frame's, `cost` what the panel takes of a frame, in microseconds.
+struct Numbers {
+    ms: f64,
+    worst: f64,
+    cost: f64,
+    c: [f64; COUNTERS],
+    pc: Pc,
+    /// The game's committed memory, and the card's: the budget, what is used, and shared.
+    private: u64,
+    budget: u64,
+    used: u64,
+    shared: u64,
+    console: &'static str,
+    build: String,
+    /// The size the scene is drawn at under DLSS, and the size shown.
+    scene: Option<[u32; 2]>,
+    output: [u32; 2],
+    upscaler: StatRow,
+    framegen: StatRow,
+    /// Which ray tracing runs, and whether any does.
+    rays: (&'static str, bool),
+    /// The PC's parts (`specs.rs`).
+    specs: Vec<String>,
+}
+
+/// The rows: the parts shown, top to bottom, a line between two of them.
+fn rows(n: &Numbers, parts: Parts) -> Vec<StatRow> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
+    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
+    let (ms, c, pc) = (n.ms, &n.c, n.pc);
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
+    let small = |label: &str, value: String| StatRow::Metric { label: label.to_owned(), value, color: theme::MUTED, bold: false, small: true };
+    let mut groups: Vec<Vec<StatRow>> = Vec::new();
+    if parts.fps {
+        groups.push(vec![
+            StatRow::Metric { label: "FPS".to_owned(), value: format!("{fps:.1}"), color: theme::CYAN, bold: true, small: false },
+            metric("FRAME", format!("{ms:.1} MS"), theme::TEXT),
+            metric("LONGEST", format!("{:.0} MS", n.worst), theme::MUTED),
+        ]);
+    }
+    if parts.game {
+        groups.push(vec![metric("CONSOLE", n.console.to_owned(), theme::TEXT), metric("BUILD", n.build.to_uppercase().chars().take(28).collect(), theme::MUTED)]);
+    }
+    if parts.picture {
+        let mut group = Vec::new();
+        if let Some(scene) = n.scene {
+            group.push(metric("SCENE", size(scene), theme::TEXT));
+        }
+        group.push(metric("OUTPUT", size(n.output), theme::TEXT));
+        group.push(n.upscaler.clone());
+        group.push(n.framegen.clone());
+        let (rays, on) = n.rays;
+        group.push(StatRow::Metric { label: "RAY TRACING".to_owned(), value: rays.to_owned(), color: if on { theme::PINK } else { theme::MUTED }, bold: on, small: false });
+        groups.push(group);
+    }
+    if parts.gpu {
+        // Draws skipped show in the warning colour.
+        let dropped = if c[8] >= 1.0 { theme::CORAL } else { theme::MINT };
+        groups.push(vec![
+            metric("GPU BUSY", format!("{:.1} MS", ms - idle), theme::TEXT),
+            metric("WAITS FOR GPU", format!("{:.1} MS", c[3] / 1e3), theme::TEXT),
+            metric("DRAWS", format!("{:.0}", c[10]), theme::TEXT),
+            metric("DROPPED", format!("{:.0}", c[8]), dropped),
+        ]);
+    }
+    if parts.memory {
+        // Video memory near its budget shows in the warning colour.
+        let vram = if n.budget > 0 && n.used as f64 > n.budget as f64 * 0.85 { theme::CORAL } else { theme::TEXT };
+        groups.push(vec![
+            metric("GAME RAM", format!("{:.1} GB", gb(n.private)), theme::TEXT),
+            metric("VRAM", format!("{:.1}/{:.1} GB", gb(n.used), gb(n.budget)), vram),
+            metric("SHARED", format!("{:.1} GB", gb(n.shared)), theme::MUTED),
+        ]);
+    }
+    if parts.cpu {
+        // Little free memory shows in the note's colour.
+        let free = if pc.free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
+        groups.push(vec![
+            metric("CPU GAME", format!("{:.0}%", pc.cpu_game), theme::TEXT),
+            metric("CPU PC", format!("{:.0}%", pc.cpu_pc), theme::TEXT),
+            metric("FREE RAM", format!("{:.1}/{:.0} GB", gb(pc.free), gb(pc.total)), free),
+            small("COMMIT LEFT", format!("{:.1} GB", gb(pc.commit_left))),
+        ]);
+    }
+    if parts.specs && !n.specs.is_empty() {
+        groups.push(n.specs.iter().map(|line| StatRow::Line(line.chars().take(COLUMNS as usize).collect())).collect());
+    }
+    if parts.cost {
+        groups.push(vec![small("THIS PANEL", format!("{:.0} US A FRAME", n.cost))]);
+    }
+    let mut out = Vec::new();
+    for group in groups {
+        if !out.is_empty() {
+            out.push(StatRow::Divider);
+        }
+        out.extend(group);
+    }
+    out
+}
+
+/// The numbers now. `c`: [`Counters`] per frame, `output` the picture's size.
+#[allow(clippy::too_many_arguments)]
+fn numbers(c: [f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host, parts: Parts) -> Numbers {
+    let (_, private) = process_memory();
+    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "SERIES S",
         crate::console::Console::SeriesX => "SERIES X",
     };
     let dlss = crate::streamline::upscaled_lately();
-    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
-    let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
-    };
     // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
     // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
     let rays = if crate::hwrt::active() {
-        "RAY TRACING HARDWARE (DXR)"
+        ("HARDWARE (DXR)", true)
     } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
-        "RAY TRACING SOFTWARE"
+        ("SOFTWARE", true)
     } else {
-        "RAY TRACING OFF"
+        ("OFF", false)
     };
-    let [cpu, free] = pc_lines(pc);
-    let mut out = Vec::new();
-    if parts.fps {
-        out.push(format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"));
+    Numbers {
+        ms,
+        worst,
+        cost,
+        c,
+        pc,
+        private,
+        budget,
+        used,
+        shared,
+        console,
+        build: env!("VICTORY_BUILD").to_owned(),
+        scene: dlss.map(|(_, scene, ..)| scene),
+        output: dlss.map_or([output.0, output.1], |(_, _, out, _)| out),
+        upscaler: upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
+        framegen: generated(1e3 / ms.max(0.001), crate::streamline::framegen_reading()),
+        rays,
+        specs: if parts.specs { super::specs::lines(host, COLUMNS as usize) } else { Vec::new() },
     }
-    if parts.game {
-        out.push(format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase());
-    }
-    if parts.picture {
-        out.push(picture);
-        out.push(upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))));
-        out.push(generated(fps, crate::streamline::framegen_reading()));
-        out.push(rays.to_owned());
-    }
-    if parts.gpu {
-        out.push(format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3));
-        out.push(format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]));
-    }
-    if parts.memory {
-        out.push(format!("GAME RAM {:.1} GB", gb(private)));
-        out.push(format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)));
-    }
-    if parts.cpu {
-        out.push(cpu);
-        out.push(free);
-    }
-    if parts.specs {
-        out.extend(super::specs::lines(host, COLUMNS as usize));
-    }
-    if parts.cost {
-        out.push(format!("THIS PANEL {:.0} US A FRAME", cost));
-    }
-    if parts.graphs {
-        out.push(LEGEND.to_owned());
-    }
-    out.truncate(MOST_LINES as usize);
-    out
 }
 
-/// The buffers of a box that size and format.
+/// The measures of the stats panel at a scale, in pixels.
+#[derive(Clone, Copy)]
+struct StatsMeasures {
+    width: u32,
+    pad: u32,
+    /// The first row's top, and the room under the last.
+    top: u32,
+    bottom: u32,
+    /// The rows' text and their step down, and the smaller rows'.
+    face: u32,
+    step: u32,
+    small_face: u32,
+    small_step: u32,
+    /// A dividing line's room, and how far under the row above it lies.
+    divider: u32,
+    divider_at: u32,
+    graph: u32,
+    graph_gap: u32,
+}
+
+fn stats_measures(pct: u32) -> StatsMeasures {
+    let lp = layout_scale(pct);
+    StatsMeasures {
+        width: s(STATS_WIDTH, lp),
+        pad: s(10, lp),
+        top: bar(pct) + s(7, lp),
+        bottom: s(7, lp),
+        face: text_px(12, pct),
+        step: s(15, lp),
+        small_face: text_px(10, pct),
+        small_step: s(13, lp),
+        divider: s(7, lp),
+        divider_at: s(2, lp),
+        graph: s(14, lp),
+        graph_gap: s(4, lp),
+    }
+}
+
+/// Where the stats panel's rows lie: the top of each row, the top of each graph, and the
+/// height of the box that holds them. The drawing and the size of what is copied both come
+/// from here.
+#[derive(Debug, PartialEq)]
+struct StatsPlaces {
+    rows: Vec<u32>,
+    graphs: Vec<u32>,
+    height: u32,
+}
+
+fn stats_places(rows: &[StatRow], graphs: bool, pct: u32) -> StatsPlaces {
+    let m = stats_measures(pct);
+    let mut y = m.top;
+    let mut tops = Vec::with_capacity(rows.len());
+    for row in rows {
+        tops.push(y);
+        y += match row {
+            StatRow::Metric { small: false, .. } => m.step,
+            StatRow::Metric { small: true, .. } | StatRow::Line(_) => m.small_step,
+            StatRow::Divider => m.divider,
+        };
+    }
+    let mut graph_tops = Vec::new();
+    if graphs {
+        // A dividing line, unless the graphs are all there is.
+        if !rows.is_empty() {
+            y += m.divider;
+        }
+        for _ in 0..GRAPHS {
+            graph_tops.push(y);
+            y += m.graph + m.graph_gap;
+        }
+        y -= m.graph_gap;
+    }
+    StatsPlaces { rows: tops, graphs: graph_tops, height: y + m.bottom }
+}
+
+/// The stats panel's picture and how much of its height is drawn. `graphs`: the samples of
+/// each graph, 0 to 1 of its scale, or none for a panel without graphs.
+fn render_stats(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, pct: u32) -> Option<(Canvas, u32)> {
+    let (w, most) = box_size(Kind::Stats, pct);
+    let mut c = Canvas::new(w, most)?;
+    let m = stats_measures(pct);
+    let places = stats_places(rows, graphs.is_some(), pct);
+    let height = places.height.min(most);
+    let line = border(pct);
+    let shade = shadow(pct);
+    let (left, right) = (m.pad as i32, (w - m.pad) as i32);
+
+    c.clear(theme::BG);
+    c.stroke_border(line, height, theme::BORDER);
+    c.top_gradient_bar(w, bar(pct), theme::PINK, theme::CYAN);
+
+    for (row, &y) in rows.iter().zip(&places.rows) {
+        match row {
+            StatRow::Metric { label, value, color, bold, small } => {
+                let px = if *small { m.small_face } else { m.face };
+                let name = if *small { theme::MUTED } else { theme::LABEL };
+                c.text(left, y as i32, label, Face::mono(px, false), name, shade);
+                // (A number too long for its row, as a long build name, is cut, not drawn over the name.)
+                let room = right - left - c.text_width(label, Face::mono(px, false)) - c.text_width(" ", Face::mono(px, false));
+                let value = c.fitted(value, Face::mono(px, *bold), room);
+                c.text_right(right, y as i32, value, Face::mono(px, *bold), *color, shade);
+            }
+            StatRow::Line(text) => {
+                let face = Face::mono(m.small_face, false);
+                let text = c.fitted(text, face, right - left);
+                c.text(left, y as i32, text, face, theme::MUTED, shade);
+            }
+            StatRow::Divider => c.fill_rect(m.pad, y + m.divider_at, w - m.pad, y + m.divider_at + line, theme::DIVIDER),
+        }
+    }
+    if let Some(history) = graphs {
+        if let (Some(&first), false) = (places.graphs.first(), rows.is_empty()) {
+            let at = first - m.divider + m.divider_at;
+            c.fill_rect(m.pad, at, w - m.pad, at + line, theme::DIVIDER);
+        }
+        let (x0, x1) = (m.pad, w - m.pad);
+        let across = x1 - x0;
+        for (i, &top) in places.graphs.iter().enumerate() {
+            c.fill_rect(x0, top, x1, top + m.graph, theme::GRAPH_BG);
+            let samples = history.get(i).map_or(&[][..], Vec::as_slice);
+            for dx in 0..across {
+                // The newest on the right; the whole history across the graph, whatever its width.
+                let back = ((across - 1 - dx) as usize * HISTORY) / across as usize;
+                let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else { continue };
+                let high = (value.clamp(0.0, 1.0) * m.graph as f32).round() as u32;
+                c.fill_rect(x0 + dx, top + m.graph - high, x0 + dx + 1, top + m.graph, GRAPH_COLOURS[i]);
+            }
+            // Its name in its corner, on a patch of the graph's background: the bars under it
+            // are bright.
+            let face = Face::mono(text_px(9, pct), true);
+            let patch = c.text_width(GRAPH_NAMES[i], face).max(0) as u32 + 2 * line + 2;
+            c.fill_rect(x0, top, (x0 + patch).min(x1), top + (face.px + 2 * line).min(m.graph), theme::GRAPH_BG);
+            c.text(x0 as i32 + 2, top as i32, GRAPH_NAMES[i], face, theme::TEXT, 0);
+        }
+    }
+    Some((c, height))
+}
+
+/// The coloured bar along the top of a box.
+fn bar(pct: u32) -> u32 {
+    s(3, layout_scale(pct))
+}
+
+/// The measures of the notice and of the advisor: the text's left edge, its first line's top,
+/// its size and its step down.
+fn notice_measures(pct: u32) -> (u32, u32, u32, u32) {
+    let lp = layout_scale(pct);
+    (s(14, lp), bar(pct) + s(9, lp), text_px(13, pct), s(18, lp))
+}
+
+fn advisor_measures(pct: u32) -> (u32, u32, u32, u32) {
+    let lp = layout_scale(pct);
+    (s(14, lp), bar(pct) + s(8, lp), text_px(12, pct), s(17, lp))
+}
+
+/// The start's notice: its first line as a heading, each line cut at the box's columns.
+fn render_notice(lines: &[String], kind: Kind, pct: u32) -> Option<Canvas> {
+    let (w, h) = box_size(kind, pct);
+    let columns = match kind {
+        Kind::Notice(columns, _) => columns as usize,
+        _ => NOTICE_COLUMNS as usize,
+    };
+    let mut c = Canvas::new(w, h)?;
+    let (left, top, px, step) = notice_measures(pct);
+    c.clear(theme::BG);
+    c.stroke_border(border(pct), h, theme::BORDER);
+    c.top_gradient_bar(w, bar(pct), theme::PINK, theme::CYAN);
+    for (i, line) in lines.iter().enumerate() {
+        let text: String = line.chars().take(columns).collect();
+        let face = Face::mono(px, i == 0);
+        let text = c.fitted(&text, face, (w - 2 * left) as i32);
+        let color = if i == 0 { theme::CYAN } else { theme::TEXT };
+        c.text(left as i32, (top + i as u32 * step) as i32, text, face, color, shadow(pct));
+    }
+    Some(c)
+}
+
+/// How an advisor's line is drawn: the headline, what limits, what helps, a note, the rest.
+fn advice_look(index: usize, line: &str) -> (Rgb, bool) {
+    if index == 0 {
+        (theme::CYAN, true)
+    } else if line.starts_with("LIMIT:") || line.starts_with("ALSO:") {
+        (theme::CORAL, true)
+    } else if line.starts_with("  TRY:") {
+        (theme::MINT, false)
+    } else if line.starts_with("NOTE:") {
+        (theme::AMBER, false)
+    } else {
+        (theme::MUTED, false)
+    }
+}
+
+/// The height of an advisor of `lines` lines at `pct` percent.
+fn advisor_height(lines: usize, pct: u32) -> u32 {
+    let (_, top, _, step) = advisor_measures(pct);
+    (top + lines.max(1) as u32 * step + s(6, layout_scale(pct))).min(box_size(Kind::Advisor, pct).1)
+}
+
+/// The advisor's picture and how much of its height is drawn: as high as its lines.
+fn render_advisor(lines: &[String], pct: u32) -> Option<(Canvas, u32)> {
+    let (w, most) = box_size(Kind::Advisor, pct);
+    let mut c = Canvas::new(w, most)?;
+    let (left, top, px, step) = advisor_measures(pct);
+    let height = advisor_height(lines.len(), pct);
+    c.clear(theme::BG);
+    c.stroke_border(border(pct), height, theme::BORDER);
+    c.top_gradient_bar(w, bar(pct), theme::PINK, theme::CYAN);
+    for (i, line) in lines.iter().enumerate() {
+        let (color, bold) = advice_look(i, line);
+        let face = Face::mono(px, bold);
+        let line = c.fitted(line, face, (w - 2 * left) as i32);
+        c.text(left as i32, (top + i as u32 * step) as i32, line, face, color, shadow(pct));
+    }
+    Some((c, height))
+}
+
+/// The buffers of a box of that kind, format and scale.
 struct Buffers {
-    shape: Shape,
-    /// The shape of the last picture written (within `shape`).
-    drawn: Shape,
     /// Painted as 8-bit RGBA with alpha for [`super::overlay`], not in `format`.
     blend: bool,
     format: DXGI_FORMAT,
-    scale: u32,
+    pct: u32,
+    /// The size of the biggest picture ([`box_size`]), and the height of the one written last.
+    width: u32,
+    height: u32,
+    drawn: u32,
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
@@ -462,13 +701,13 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        Self::new_for(host, shape, format, scale, false)
+    fn new(host: &Host, kind: Kind, format: DXGI_FORMAT, pct: u32) -> Option<Buffers> {
+        Self::new_for(host, kind, format, pct, false)
     }
 
-    fn new_for(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32, blend: bool) -> Option<Buffers> {
-        let (width, height) = size(shape, scale);
-        let bytes_each = if blend { 4 } else { colours(format)?[0].len() as u32 };
+    fn new_for(host: &Host, kind: Kind, format: DXGI_FORMAT, pct: u32, blend: bool) -> Option<Buffers> {
+        let (width, height) = box_size(kind, pct);
+        let bytes_each = if blend { 4 } else { bpp(format)? };
         let pitch = (width * bytes_each).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -493,24 +732,19 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { shape, drawn: shape, blend, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
+        let card = card?;
+        Some(Buffers { blend, format, pct, width, height, drawn: height, pitch, uploads, card, turn: 0, fresh: false })
     }
 
-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
-        self.write_shaped(lines, graphs, self.shape);
-    }
-
-    /// Writes a picture of `shape`, which fits in the buffers' own.
-    fn write_shaped(&mut self, lines: &[String], graphs: &[Vec<f32>], shape: Shape) {
-        const SEE: [&[u8]; 2] = [&[0, 0, 0, 0], &[0xFF, 0xFF, 0xFF, 0xFF]];
-        let colours = if self.blend {
-            SEE
-        } else {
-            let Some(colours) = colours(self.format) else { return };
-            colours
-        };
-        self.drawn = shape;
-        let picture = painted(lines, graphs, shape, self.scale, colours, self.pitch as usize);
+    /// Writes the picture `canvas`, of the buffers' size, of which the first `drawn` rows are
+    /// shown.
+    fn write(&mut self, canvas: &Canvas, drawn: u32) {
+        if (canvas.width, canvas.height) != (self.width, self.height) {
+            return;
+        }
+        let picture = if self.blend { canvas.pack_see(self.pitch as usize, theme::BG) } else { canvas.pack(self.format, self.pitch as usize) };
+        let Some(picture) = picture else { return };
+        self.drawn = drawn.min(self.height);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -520,7 +754,7 @@ impl Buffers {
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
     /// state to be copied into), its upper left corner at `at`.
     fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
-        let (w, h) = size(self.drawn, self.scale);
+        let (w, h) = (self.width, self.drawn);
         if at.0 >= width || at.1 >= height {
             return;
         }
@@ -538,8 +772,8 @@ impl Buffers {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: self.format,
-                            Width: w,
-                            Height: h,
+                            Width: self.width,
+                            Height: self.height,
                             Depth: 1,
                             RowPitch: self.pitch,
                         },
@@ -557,6 +791,12 @@ impl Buffers {
     }
 }
 
+/// Where a box in a corner lies: its margin from the picture's edges, as far as it fits.
+fn corner(pct: u32, (w, h): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
+    let margin = s(10, layout_scale(pct));
+    (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     since: Instant,
@@ -566,7 +806,11 @@ pub(super) struct Panel {
     /// What this took since the last text.
     cost: Duration,
     before: Counters,
-    lines: Vec<String>,
+    /// The rows of the last text, and whether the graphs are under them.
+    rows: Vec<StatRow>,
+    graphs: bool,
+    /// A text was made: there is something to show.
+    made: bool,
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -578,8 +822,6 @@ pub(super) struct Panel {
     history: Vec<Vec<f32>>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
-    /// The box the last text makes (its lines, and graphs or none).
-    shape: Shape,
 }
 
 impl Panel {
@@ -593,15 +835,16 @@ impl Panel {
             worst: 0.0,
             cost: Duration::ZERO,
             before: Counters::default(),
-            lines: Vec::new(),
+            rows: Vec::new(),
+            graphs: false,
+            made: false,
             changed: false,
             buffers: None,
             failed: false,
             failed_at: None,
             output: (0, 0),
-            history: vec![Vec::new(); GRAPHS as usize],
+            history: vec![Vec::new(); GRAPHS],
             cpu: None,
-            shape: PANEL,
         }
     }
 
@@ -661,8 +904,9 @@ impl Panel {
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
         let pc = self.sample(1e3 / ms.max(0.001), host);
         let parts = parts();
-        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host, parts);
-        self.shape = Shape { columns: COLUMNS, lines: self.lines.len() as u32, graphs: if parts.graphs { GRAPHS } else { 0 } };
+        self.rows = rows(&numbers(c, ms, self.worst, cost, pc, self.output, host, parts), parts);
+        self.graphs = parts.graphs;
+        self.made = true;
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -680,11 +924,11 @@ impl Panel {
     ) {
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again.
-        let scale = scale(height);
-        if self.failed && self.failed_at == Some((format, scale)) {
+        let pct = ui_scale(height);
+        if self.failed && self.failed_at == Some((format, pct)) {
             return;
         }
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
+        if !shown().load(Ordering::Relaxed) || !self.made || (self.rows.is_empty() && !self.graphs) {
             return;
         }
         let began = Instant::now();
@@ -695,18 +939,22 @@ impl Panel {
         // See-through (`VICTORY_PANEL_SEE`): painted with alpha and blended.
         let solid = super::overlay::solid().filter(|_| super::overlay::takes(format));
         let blend = solid.is_some();
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.blend) != (format, scale, blend)) {
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct, b.blend) != (format, pct, blend)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new_for(host, BIGGEST, format, scale, blend);
+            self.buffers = Buffers::new_for(host, Kind::Stats, format, pct, blend);
             self.failed = self.buffers.is_none();
-            self.failed_at = self.failed.then_some((format, scale));
+            self.failed_at = self.failed.then_some((format, pct));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write_shaped(&self.lines, &self.history, self.shape);
+        if std::mem::take(&mut self.changed)
+            && let Some((canvas, drawn)) = render_stats(&self.rows, self.graphs.then_some(&self.history[..]), pct)
+        {
+            buffers.write(&canvas, drawn);
         }
+        let size = (buffers.width, buffers.drawn);
+        let at = corner(pct, size, (width, height));
         match solid {
             Some(solid) => {
                 // SAFETY: an open list and live buffers.
@@ -716,15 +964,14 @@ impl Panel {
                         crate::barstat::rb(&list.list, &[transition(&buffers.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
                     }
                 }
-                let size = size(buffers.drawn, buffers.scale);
-                if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, (0, 0), size, solid) {
+                if !super::overlay::draw(host, list, back, format, (width, height), &buffers.card, buffers.pitch, at, size, solid) {
                     // No pipeline: solid from the next frame on.
                     // SAFETY: plain variable change, read by this thread.
                     unsafe { std::env::remove_var("VICTORY_PANEL_SEE") };
                     self.changed = true;
                 }
             }
-            None => buffers.copy(&list.list, back, (0, 0), (width, height)),
+            None => buffers.copy(&list.list, back, at, (width, height)),
         }
         self.cost += began.elapsed();
     }
@@ -740,7 +987,7 @@ const NOTICE_COLUMNS: u32 = 52;
 /// every build, nothing without a notice.
 pub(super) struct Notice {
     lines: Vec<String>,
-    shape: Shape,
+    kind: Kind,
     since: Option<Instant>,
     buffers: Option<Buffers>,
     written: bool,
@@ -758,9 +1005,9 @@ impl Notice {
         }
         let lines: Vec<String> =
             start.into_iter().chain(warmup).chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
-        let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
-        let shape = Shape { columns, lines: lines.len() as u32, graphs: 0 };
-        Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
+        let columns = lines.iter().map(|l| l.chars().count() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
+        let kind = Kind::Notice(columns, lines.len() as u32);
+        Notice { done: lines.is_empty(), lines, kind, since: None, buffers: None, written: false }
     }
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
@@ -778,10 +1025,10 @@ impl Notice {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        let pct = ui_scale(height);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, self.shape, format, scale);
+            self.buffers = Buffers::new(host, self.kind, format, pct);
             self.written = false;
             if self.buffers.is_none() {
                 self.done = true;
@@ -789,11 +1036,12 @@ impl Notice {
             }
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if !std::mem::replace(&mut self.written, true) {
-            buffers.write(&self.lines, &[]);
+        if !std::mem::replace(&mut self.written, true)
+            && let Some(canvas) = render_notice(&self.lines, self.kind, pct)
+        {
+            buffers.write(&canvas, canvas.height);
         }
-        let (w, _) = size(self.shape, scale);
-        let at = (width.saturating_sub(w) / 2, 24 * scale);
+        let at = (width.saturating_sub(buffers.width) / 2, s(18, layout_scale(pct)));
         buffers.copy(&list.list, back, at, (width, height));
     }
 }
@@ -805,10 +1053,11 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(crate::switch::on("VICTORY_ADVISOR")))
 }
 
-/// The explainer's box: what holds the frame rate back now, and what helps.
-const ADVISOR: Shape = Shape { columns: 68, lines: 9, graphs: 0 };
-/// The lines [`advice`] may fill; the last two are the first start's ([`FIRST_START`]).
+/// The lines [`advice`] may fill; the first start's two ([`FIRST_START`]) come under them.
 const ADVICE_LINES: usize = 7;
+/// The longest line of the advisor, in characters.
+#[cfg(test)]
+const ADVICE_COLUMNS: usize = 68;
 
 /// F2 was pressed since the last call, with one of our windows in front: the explainer is
 /// shown or hidden.
@@ -1046,25 +1295,26 @@ impl Advisor {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        let pct = ui_scale(height);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.pct) != (format, pct)) {
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, ADVISOR, format, scale);
+            self.buffers = Buffers::new(host, Kind::Advisor, format, pct);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
             let mut lines = self.lines.clone();
-            lines.resize(ADVICE_LINES, String::new());
+            lines.truncate(ADVICE_LINES);
             if self.first && !advisor_shown().load(Ordering::Relaxed) {
                 lines.extend(FIRST_START.map(str::to_owned));
             }
-            lines.resize(ADVISOR.lines as usize, String::new());
-            buffers.write(&lines, &[]);
+            if let Some((canvas, drawn)) = render_advisor(&lines, pct) {
+                buffers.write(&canvas, drawn);
+            }
         }
-        let (w, _) = size(ADVISOR, scale);
-        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
+        let at = (width.saturating_sub(buffers.width) / 2, s(10, layout_scale(pct)).min(height.saturating_sub(buffers.drawn)));
+        buffers.copy(&list.list, back, at, (width, height));
     }
 }
 
@@ -1078,6 +1328,10 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scales a box is checked at: the override's least, the limits, 100%, and 1080 and
+    /// 1440 lines.
+    const SCALES: [u32; 6] = [50, 95, 100, 117, 156, 275];
 
     /// A panel re-shown within a second starts its window over: the hidden
     /// gap is not a frame time (`LONGEST` printed about a second), and the
@@ -1101,92 +1355,249 @@ mod tests {
         shown().store(was, Ordering::Relaxed);
     }
 
-    /// Every character the lines use has its own picture, and no two look
-    /// alike.
+    /// Every character the rows use is drawn, and as wide as every other: names and numbers
+    /// line up, and a line's width is its characters' count.
     #[test]
-    fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./- %:").collect();
-        for (i, a) in used.iter().enumerate() {
-            assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
-            assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
-            for b in &used[i + 1..] {
-                assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
+    fn characters_are_drawn_and_line_up() {
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-%:()+,").collect();
+        let mut c = Canvas::new(64, 64).expect("a canvas");
+        for pct in SCALES {
+            let face = Face::mono(stats_measures(pct).face, false);
+            let wide = c.text_width("0", face);
+            assert!(wide > 0);
+            for &ch in &used {
+                let text = (ch as char).to_string();
+                assert_eq!(c.text_width(&text, face), wide, "{text} at {pct}%");
+                c.clear(theme::BG);
+                c.text(8, 8, &text, face, theme::TEXT, 0);
+                assert!((0..64).any(|x| (0..64).any(|y| c.pixel(x, y) != theme::BG)), "{text} is not drawn at {pct}%");
             }
         }
     }
 
-    /// The frame generation line fits the box and says what is shown.
+    fn label_and_value(row: &StatRow) -> (&str, &str) {
+        match row {
+            StatRow::Metric { label, value, .. } => (label, value),
+            other => panic!("not a metric: {other:?}"),
+        }
+    }
+
+    /// The frame generation row says what is shown.
     #[test]
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
-        assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
-        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
-        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
-        assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
+        let told = |fps: f64, reading| {
+            let row = generated(fps, reading);
+            let (label, value) = label_and_value(&row);
+            format!("{label}: {value}")
+        };
+        assert_eq!(told(27.5, Off), "FRAME GEN: OFF");
+        assert_eq!(told(27.5, Dlss(None)), "FRAME GEN: WAITING FOR PRESENT");
+        assert_eq!(told(27.5, Dlss(Some(0))), "FRAME GEN 0X: SHOWN 0.0 FPS");
+        assert_eq!(told(27.5, Dlss(Some(1))), "FRAME GEN 1X: SHOWN 27.5 FPS");
+        assert_eq!(told(27.5, Dlss(Some(2))), "FRAME GEN 2X: SHOWN 55.0 FPS");
+        assert_eq!(told(27.5, Fsr), "FSR 3 FRAME GEN: TARGET 2X");
+        rows_fit(&[generated(999.9, Dlss(Some(6))), generated(27.5, Dlss(None)), generated(27.5, Fsr)]);
     }
 
-    /// The upscaling line names DLSS's mode and preset, and fits the box.
+    /// The upscaling row names DLSS's mode and preset, and fits the box.
     #[test]
     fn the_upscaler_is_told() {
-        assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
-        assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
-        assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
-        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
+        assert_eq!(label_and_value(&upscaler(Some(("quality", Some('K'))))), ("DLSS", "QUALITY  PRESET K"));
+        assert_eq!(label_and_value(&upscaler(Some(("ultra performance", None)))), ("DLSS", "ULTRA PERFORMANCE"));
+        assert_eq!(label_and_value(&upscaler(None)), ("DLSS", "OFF  THE TITLE UPSCALES"));
+        rows_fit(&[upscaler(Some(("ultra performance", Some('M')))), upscaler(None)]);
     }
 
+    /// Each row's name and number lie beside each other inside the box, with a space
+    /// between, at every scale.
+    fn rows_fit(rows: &[StatRow]) {
+        let mut c = Canvas::new(8, 8).expect("a canvas");
+        for pct in SCALES {
+            let m = stats_measures(pct);
+            let room = (m.width - 2 * m.pad) as i32;
+            for row in rows {
+                match row {
+                    StatRow::Metric { label, value, bold, small, .. } => {
+                        let px = if *small { m.small_face } else { m.face };
+                        let gap = c.text_width(" ", Face::mono(px, false));
+                        let wide = c.text_width(label, Face::mono(px, false)) + gap + c.text_width(value, Face::mono(px, *bold));
+                        assert!(wide <= room, "{label} {value}: {wide} of {room} pixels at {pct}%");
+                    }
+                    StatRow::Line(text) => {
+                        let wide = c.text_width(text, Face::mono(m.small_face, false));
+                        assert!(wide <= room, "{text}: {wide} of {room} pixels at {pct}%");
+                    }
+                    StatRow::Divider => {}
+                }
+            }
+        }
+    }
+
+    /// The fullest panel: every number as long as it gets.
+    fn fullest() -> Numbers {
+        let mut c = [0.0; COUNTERS];
+        (c[1], c[3], c[8], c[10]) = (1.0e6, 9_999_900.0, 99_999.0, 999_999.0);
+        Numbers {
+            ms: 9999.9,
+            worst: 99_999.0,
+            cost: 99_999.0,
+            c,
+            pc: Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 },
+            private: 99 << 30,
+            budget: 48 << 30,
+            used: 47 << 30,
+            shared: 99 << 30,
+            console: "SERIES X",
+            build: "v2026.11.30.01-123-and-more-than-fits".to_owned(),
+            scene: Some([3840, 2160]),
+            output: [7680, 4320],
+            upscaler: upscaler(Some(("ultra performance", Some('M')))),
+            framegen: generated(999.9, crate::streamline::FramegenReading::Dlss(Some(6))),
+            rays: ("HARDWARE (DXR)", true),
+            specs: vec!["W".repeat(COLUMNS as usize + 5); 4],
+        }
+    }
+
+    const ALL: Parts = Parts { fps: true, game: true, picture: true, gpu: true, memory: true, cpu: true, specs: true, cost: true, graphs: true };
+    const NONE: Parts = Parts { fps: false, game: false, picture: false, gpu: false, memory: false, cpu: false, specs: false, cost: false, graphs: false };
+
+    /// Every part shows its rows, and only while it is on; a line lies between two parts,
+    /// never first or last.
+    #[test]
+    fn the_parts_shown_make_the_rows() {
+        let n = fullest();
+        let labels = |parts: Parts| -> Vec<String> {
+            rows(&n, parts)
+                .iter()
+                .map(|r| match r {
+                    StatRow::Metric { label, .. } => label.clone(),
+                    StatRow::Line(text) => format!("LINE {}", text.len()),
+                    StatRow::Divider => "-".to_owned(),
+                })
+                .collect()
+        };
+        assert!(labels(NONE).is_empty());
+        assert_eq!(labels(Parts { fps: true, ..NONE }), ["FPS", "FRAME", "LONGEST"]);
+        assert_eq!(labels(Parts { game: true, ..NONE }), ["CONSOLE", "BUILD"]);
+        assert_eq!(labels(Parts { picture: true, ..NONE }), ["SCENE", "OUTPUT", "DLSS", "FRAME GEN 6X", "RAY TRACING"]);
+        assert_eq!(labels(Parts { gpu: true, ..NONE }), ["GPU BUSY", "WAITS FOR GPU", "DRAWS", "DROPPED"]);
+        assert_eq!(labels(Parts { memory: true, ..NONE }), ["GAME RAM", "VRAM", "SHARED"]);
+        assert_eq!(labels(Parts { cpu: true, ..NONE }), ["CPU GAME", "CPU PC", "FREE RAM", "COMMIT LEFT"]);
+        assert_eq!(labels(Parts { specs: true, ..NONE }), ["LINE 40"; 4]);
+        assert_eq!(labels(Parts { cost: true, ..NONE }), ["THIS PANEL"]);
+        assert_eq!(labels(Parts { fps: true, cost: true, ..NONE }), ["FPS", "FRAME", "LONGEST", "-", "THIS PANEL"]);
+        let all = labels(ALL);
+        assert_eq!(all.iter().filter(|l| *l == "-").count(), 7);
+        assert!(all.first().is_some_and(|l| l != "-") && all.last().is_some_and(|l| l != "-"));
+        // Without DLSS there is no scene's size, and the size shown is the picture's.
+        let plain = rows(&Numbers { scene: None, output: [1920, 1080], ..fullest() }, Parts { picture: true, ..NONE });
+        assert_eq!(label_and_value(&plain[0]), ("OUTPUT", "1920X1080"));
+        // What is wrong shows in the warning colours.
+        let colour = |rows: &[StatRow], name: &str| rows.iter().find_map(|r| matches!(r, StatRow::Metric { label, .. } if label == name).then(|| match r {
+            StatRow::Metric { color, .. } => *color,
+            _ => unreachable!(),
+        }));
+        let full = rows(&n, ALL);
+        assert_eq!(colour(&full, "DROPPED"), Some(theme::CORAL));
+        assert_eq!(colour(&full, "VRAM"), Some(theme::CORAL));
+        let calm = rows(&Numbers { c: [0.0; COUNTERS], used: 4 << 30, pc: Pc { free: 1 << 30, ..n.pc }, ..fullest() }, ALL);
+        assert_eq!(colour(&calm, "DROPPED"), Some(theme::MINT));
+        assert_eq!(colour(&calm, "VRAM"), Some(theme::TEXT));
+        assert_eq!(colour(&calm, "FREE RAM"), Some(theme::AMBER));
+    }
+
+    /// The fullest panel fits its box at every scale: each row across it, and all of them
+    /// with the graphs down it.
+    #[test]
+    fn the_fullest_panel_fits_its_box() {
+        let full = rows(&fullest(), ALL);
+        rows_fit(&full);
+        for pct in SCALES {
+            let (w, most) = box_size(Kind::Stats, pct);
+            let places = stats_places(&full, true, pct);
+            assert_eq!(places.rows.len(), full.len());
+            assert_eq!(places.graphs.len(), GRAPHS);
+            assert!(places.rows.windows(2).all(|p| p[0] < p[1]), "rows out of order at {pct}%");
+            assert!(places.rows.last() < places.graphs.first());
+            assert!(places.height <= most, "{} of {most} pixels at {pct}%", places.height);
+            assert_eq!(w, stats_measures(pct).width);
+            // Fewer parts make a lower box, and none but the graphs still a box.
+            let few = stats_places(&rows(&fullest(), Parts { fps: true, ..NONE }), false, pct);
+            assert!(few.height < places.height && few.graphs.is_empty());
+            let only = stats_places(&[], true, pct);
+            assert_eq!(only.graphs.len(), GRAPHS);
+            assert!(only.height < places.height);
+        }
+    }
+
+    /// The panel's picture: a border round what is drawn of it, the coloured bar on top,
+    /// its text inside, and its bytes in every format the swap chain may have.
     #[test]
     fn a_box_is_painted() {
-        let lines = vec!["I".to_owned(), " i".to_owned()];
-        for scale in [1, 2, 4] {
-            let (width, height) = size(PANEL, scale);
-            let pitch = (width * 4).next_multiple_of(256) as usize;
-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, &[], PANEL, scale, colours, pitch);
-            assert_eq!(picture.len(), pitch * height as usize);
-            let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
-            // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
-            assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
-            // Small letters are shown as capitals, a line and a cell on.
-            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
-            // Nothing past a line's end.
-            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
+        let full = rows(&fullest(), ALL);
+        let history = vec![vec![0.5; HISTORY]; GRAPHS];
+        for pct in SCALES {
+            let (canvas, drawn) = render_stats(&full, Some(&history), pct).expect("a picture");
+            let (w, most) = box_size(Kind::Stats, pct);
+            assert_eq!((canvas.width, canvas.height), (w, most));
+            assert_eq!(drawn, stats_places(&full, true, pct).height);
+            // The bar on top runs from pink to cyan; the border goes round the rest.
+            assert_eq!(canvas.pixel(0, 0), theme::PINK);
+            assert_eq!(canvas.pixel(w - 1, 0), theme::CYAN);
+            assert_eq!(canvas.pixel(0, drawn - 1), theme::BORDER);
+            assert_eq!(canvas.pixel(w - 1, drawn / 2), theme::BORDER);
+            assert_eq!(canvas.pixel(w / 2, drawn - 1), theme::BORDER);
+            // The first row's name is drawn at the left, its number at the right, and the
+            // space under the last graph is empty.
+            let m = stats_measures(pct);
+            let top = stats_places(&full, true, pct).rows[0];
+            let lit = |x0: u32, x1: u32| (x0..x1).any(|x| (top..top + m.step).any(|y| canvas.pixel(x, y) != theme::BG));
+            assert!(lit(m.pad, w / 3), "no name at {pct}%");
+            assert!(lit(w * 2 / 3, w - m.pad), "no number at {pct}%");
+            assert!((m.pad..w - m.pad).all(|x| canvas.pixel(x, drawn - 1 - border(pct)) == theme::BG));
+            for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+                let pitch = (w * bpp(format).unwrap()).next_multiple_of(256) as usize;
+                assert_eq!(canvas.pack(format, pitch).expect("packed").len(), pitch * most as usize);
+            }
+            let pitch = (w * 4).next_multiple_of(256) as usize;
+            assert_eq!(canvas.pack_see(pitch, theme::BG).expect("packed").len(), pitch * most as usize);
         }
     }
 
     /// A graph's newest sample is its rightmost column, as high as its value;
-    /// a column with no sample yet is dark but for the dotted bottom line.
+    /// a column with no sample yet shows the graph's own background.
     #[test]
     fn graphs_are_bars_of_their_samples() {
-        let lines: Vec<String> = Vec::new();
-        let graphs = vec![vec![0.0, 1.0], vec![0.5]];
-        let top = RIM + LINES * CELL.1;
-        let right = RIM + COLUMNS * CELL.0 - 1;
-        let at = |x: u32, y: u32| lit(&lines, &graphs, PANEL, x, y);
-        // First graph, newest sample 1.0: lit from its top down.
-        assert!(at(right, top));
-        assert!(at(right, top + GRAPH - 2));
-        // The one before it, 0.0: dark above the bottom line.
-        assert!(!at(right - 1, top));
-        assert!(!at(right - 1, top + GRAPH - 2));
-        // No sample further left: dark.
-        assert!(!at(right - 5, top + GRAPH - 2));
-        // The bottom line is dotted.
-        assert_ne!(at(RIM, top + GRAPH - 1), at(RIM + 1, top + GRAPH - 1));
-        // Second graph, 0.5: dark at its top, lit near its bottom.
-        let second = top + GRAPH + GRAPH_GAP;
-        assert!(!at(right, second));
-        assert!(at(right, second + GRAPH - 3));
-        // The gap between graphs is dark.
-        assert!(!at(right, top + GRAPH));
-        // The box holds the graphs.
-        let (_, height) = size(PANEL, 1);
-        assert_eq!(height, top + GRAPHS * (GRAPH + GRAPH_GAP) + RIM);
+        for pct in SCALES {
+            let graphs = vec![vec![0.0, 1.0], vec![0.5], Vec::new(), vec![1.0; HISTORY]];
+            let (canvas, drawn) = render_stats(&[], Some(&graphs), pct).expect("a picture");
+            let places = stats_places(&[], true, pct);
+            let m = stats_measures(pct);
+            let (left, right) = (m.pad, m.width - m.pad - 1);
+            let (first, second, third, fourth) = (places.graphs[0], places.graphs[1], places.graphs[2], places.graphs[3]);
+            // First graph, newest sample 1.0: its colour from the top down.
+            assert_eq!(canvas.pixel(right, first), GRAPH_COLOURS[0]);
+            assert_eq!(canvas.pixel(right, first + m.graph - 1), GRAPH_COLOURS[0]);
+            // No sample further left: the graph's background.
+            assert_eq!(canvas.pixel(right - (m.width - 2 * m.pad) / 6, first + m.graph - 1), theme::GRAPH_BG);
+            // Second graph, 0.5: its background at the top, its colour at the bottom.
+            assert_eq!(canvas.pixel(right, second), theme::GRAPH_BG);
+            assert_eq!(canvas.pixel(right, second + m.graph - 1), GRAPH_COLOURS[1]);
+            // The gap between graphs is the box's background, and the third graph is empty.
+            assert_eq!(canvas.pixel(right, first + m.graph), theme::BG);
+            assert_eq!(canvas.pixel(right, third + m.graph - 1), theme::GRAPH_BG);
+            // A full history reaches the graph's left edge, whatever the scale: right up to
+            // the patch its name is written on, in the corner.
+            let name = Canvas::new(8, 8).unwrap().text_width(GRAPH_NAMES[3], Face::mono(text_px(9, pct), true)) as u32;
+            let patch = name + 2 * border(pct) + 2;
+            assert_eq!(canvas.pixel(left, fourth), theme::GRAPH_BG);
+            assert_eq!(canvas.pixel(left + patch, fourth), GRAPH_COLOURS[3]);
+            assert_eq!(canvas.pixel(left + patch, fourth + m.graph - 1), GRAPH_COLOURS[3]);
+            assert_eq!(canvas.pixel(left - 1, fourth + m.graph - 1), theme::BG);
+            // The box holds the graphs.
+            assert!(fourth + m.graph < drawn);
+        }
     }
 
     /// CPU use in percent: the game's of all processors, the PC's of its
@@ -1201,15 +1612,6 @@ mod tests {
         assert_eq!(cpu_percent((5, 5, 5), (5, 5, 5), 1.0, 4.0), (0.0, 0.0));
     }
 
-    /// The PC's lines and the legend fit the box.
-    #[test]
-    fn the_pc_lines_fit() {
-        let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
-        for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-        }
-    }
-
     #[test]
     fn counters_that_went_back_to_nothing_count_from_there() {
         let (mut a, mut b) = (Counters::default(), Counters::default());
@@ -1217,6 +1619,30 @@ mod tests {
         (a.0[1], b.0[1]) = (50, 20);
         let c = b.since(a, 10.0);
         assert_eq!((c[0], c[1]), (2.0, 2.0));
+    }
+
+    /// The start's notice holds its lines at every scale: the longest across its box (a
+    /// longer one is cut at the box's columns), all of them down it.
+    #[test]
+    fn the_notice_fits_its_box() {
+        let lines: Vec<String> = super::super::menu::warmup_notice(120).into_iter().chain(["W".repeat(80), "SHORT".to_owned()]).collect();
+        let columns = lines.iter().map(|l| l.len() as u32).max().unwrap().min(NOTICE_COLUMNS);
+        assert_eq!(columns, NOTICE_COLUMNS);
+        for kind in [Kind::Notice(columns, lines.len() as u32), Kind::Notice(5, 1)] {
+            let Kind::Notice(columns, count) = kind else { unreachable!() };
+            for pct in SCALES {
+                let (w, h) = box_size(kind, pct);
+                let (left, top, px, step) = notice_measures(pct);
+                let canvas = render_notice(&lines[..count as usize], kind, pct).expect("a picture");
+                assert_eq!((canvas.width, canvas.height), (w, h));
+                let mut measure = Canvas::new(8, 8).unwrap();
+                let wide = measure.text_width(&"W".repeat(columns as usize), Face::mono(px, true)) as u32;
+                assert!(left + wide + left <= w, "{columns} columns: {wide} of {w} pixels at {pct}%");
+                assert!(top + count * step <= h - border(pct), "{count} lines at {pct}%");
+                // Nothing is drawn over the right border, nor under the last line's room.
+                assert!((top..h - border(pct)).all(|y| canvas.pixel(w - 1 - border(pct), y) == theme::BG), "{columns} columns at {pct}%");
+            }
+        }
     }
 
     #[test]
@@ -1247,9 +1673,111 @@ mod tests {
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let first = FIRST_START.map(str::to_owned);
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
-            assert!(line.len() <= ADVISOR.columns as usize, "{line}");
-            assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+        // Every line fits the box across at every scale, in the weight it is drawn in.
+        let mut measure = Canvas::new(8, 8).expect("a canvas");
+        for pct in SCALES {
+            let (w, _) = box_size(Kind::Advisor, pct);
+            let (left, _, px, _) = advisor_measures(pct);
+            for (i, line) in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first).enumerate() {
+                assert!(line.len() <= ADVICE_COLUMNS, "{line}");
+                let (_, bold) = advice_look(i, line);
+                let wide = measure.text_width(line, Face::mono(px, bold)) as u32;
+                assert!(left + wide + left <= w, "{line}: {wide} of {w} pixels at {pct}%");
+            }
+            let widest = measure.text_width(&"W".repeat(ADVICE_COLUMNS), Face::mono(px, true)) as u32;
+            assert!(left + widest + left <= w, "{ADVICE_COLUMNS} columns at {pct}%");
         }
+        // What limits is drawn as a warning, what helps as advice.
+        assert_eq!(advice_look(0, &lines[0]), (theme::CYAN, true));
+        assert_eq!(advice_look(1, &lines[1]), (theme::CORAL, true));
+        assert_eq!(advice_look(2, &lines[2]), (theme::MINT, false));
+        assert_eq!(advice_look(3, &skipped[3]), (theme::AMBER, false));
+        assert_eq!(advice_look(7, FIRST_START[0]), (theme::MUTED, false));
+    }
+
+    /// The advisor's box is as high as its lines, and the fullest (the advice and the
+    /// first start's two lines) fits its buffers at every scale.
+    #[test]
+    fn the_advisor_is_as_high_as_its_lines() {
+        let lines: Vec<String> = (0..ADVICE_LINES + FIRST_START.len()).map(|i| format!("LINE {i}")).collect();
+        for pct in SCALES {
+            let (w, most) = box_size(Kind::Advisor, pct);
+            let (_, top, _, step) = advisor_measures(pct);
+            assert!(top + lines.len() as u32 * step + border(pct) <= most, "{} lines at {pct}%", lines.len());
+            let (full, high) = render_advisor(&lines, pct).expect("a picture");
+            let (_, low) = render_advisor(&lines[..3], pct).expect("a picture");
+            assert_eq!((full.width, full.height), (w, most));
+            assert!(low < high && high <= most);
+            assert_eq!((low, high), (advisor_height(3, pct), advisor_height(lines.len(), pct)));
+            assert_eq!(full.pixel(w / 2, high - 1), theme::BORDER);
+        }
+    }
+
+    /// `VICTORY_PANEL_SHOT=<folder>`: the panel's pictures as PPM files there (the fullest
+    /// panel, a usual one, the notice, the advisor), at the scale of a picture
+    /// `VICTORY_PANEL_SHOT_HEIGHT` lines high (1080 without it).
+    #[test]
+    #[ignore = "writes pictures; run with VICTORY_PANEL_SHOT"]
+    fn panel_pictures() {
+        let Some(dir) = std::env::var_os("VICTORY_PANEL_SHOT") else { return };
+        let dir = std::path::Path::new(&dir);
+        let height = std::env::var("VICTORY_PANEL_SHOT_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(1080);
+        let pct = ui_scale(height);
+        let shot = |name: &str, canvas: &Canvas, h: u32| {
+            let (w, pitch) = (canvas.width as usize, canvas.width as usize * 4);
+            let picture = canvas.pack(DXGI_FORMAT_R8G8B8A8_UNORM, pitch).expect("packed");
+            let mut ppm = format!("P6
+{w} {h}
+255
+").into_bytes();
+            for y in 0..h as usize {
+                for x in 0..w {
+                    ppm.extend_from_slice(&picture[y * pitch + x * 4..y * pitch + x * 4 + 3]);
+                }
+            }
+            std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+        };
+        let history: Vec<Vec<f32>> = (0..GRAPHS).map(|g| (0..HISTORY).map(|i| 0.5 + 0.4 * ((i + g * 40) as f32 / 17.0).sin()).collect()).collect();
+        let (canvas, drawn) = render_stats(&rows(&fullest(), ALL), Some(&history), pct).expect("a picture");
+        shot("panel-fullest", &canvas, drawn);
+        let mut c = [0.0; COUNTERS];
+        (c[1], c[3], c[10]) = (4000.0, 1200.0, 3120.0);
+        let usual = Numbers {
+            ms: 36.4,
+            worst: 52.0,
+            c,
+            pc: Pc { cpu_game: 31.0, cpu_pc: 44.0, free: 14 << 30, total: 32 << 30, commit_left: 21 << 30 },
+            private: 11 << 30,
+            budget: 11 << 30,
+            used: 6 << 30,
+            shared: 1 << 30,
+            build: "v2026.11.30.01-4".to_owned(),
+            scene: Some([1707, 960]),
+            output: [2560, 1440],
+            upscaler: upscaler(Some(("quality", Some('K')))),
+            framegen: generated(27.5, crate::streamline::FramegenReading::Dlss(Some(2))),
+            rays: ("OFF", false),
+            specs: ["CPU AMD RYZEN 7 7800X3D 8-CORE", "CPU 4.85 GHZ  16 THREADS", "RAM 32 GB  6000 MT/S  2 STICKS", "GPU GEFORCE RTX 5070  12 GB"].map(str::to_owned).to_vec(),
+            ..fullest()
+        };
+        let (canvas, drawn) = render_stats(&rows(&usual, Parts { cost: false, ..ALL }), Some(&history), pct).expect("a picture");
+        shot("panel-usual", &canvas, drawn);
+        let lines: Vec<String> = super::super::menu::warmup_notice(120);
+        let kind = Kind::Notice(lines.iter().map(|l| l.len() as u32).max().unwrap().min(NOTICE_COLUMNS), lines.len() as u32);
+        let canvas = render_notice(&lines, kind, pct).expect("a picture");
+        shot("notice", &canvas, canvas.height);
+        let sample = Sample { fps: 20.0, ms: 50.0, gpu_ms: 46.0, wait_ms: 1.0, budget: 10.0, vram: 9.9, rays: true, dlss: Some("quality"), making: 40, dropped: 12.0, ..Sample::default() };
+        let mut lines = advice(&sample);
+        lines.extend(FIRST_START.map(str::to_owned));
+        let (canvas, drawn) = render_advisor(&lines, pct).expect("a picture");
+        shot("advisor", &canvas, drawn);
+    }
+
+    /// A box in the corner keeps its margin, and stays in a picture smaller than it.
+    #[test]
+    fn a_corner_box_stays_in_the_picture() {
+        assert_eq!(corner(100, (264, 400), (1920, 1080)), (10, 10));
+        assert_eq!(corner(275, (726, 1100), (3840, 2160)), (28, 28));
+        assert_eq!(corner(100, (264, 400), (268, 300)), (4, 0));
     }
 }
