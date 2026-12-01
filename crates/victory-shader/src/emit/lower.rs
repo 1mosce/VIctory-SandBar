@@ -45,6 +45,8 @@ mod minmax;
 mod cube_array;
 use cube_array::cube_arrays;
 mod trips;
+pub(crate) mod keep_old;
+pub(crate) mod lds_batch;
 
 type Why = &'static str;
 
@@ -548,6 +550,14 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// Guarded VGPR writes whose old value no lane reads ([`keep_old::free_writes`],
+    /// `VICTORY_GUARD_LIVENESS=1`): lowered without the select that keeps it.
+    keep_free: HashSet<Value>,
+    /// LDS accesses only one half of the console wave makes ([`lds_batch::one_half`],
+    /// `VICTORY_LDS_BATCH=1`), and the half of the last LDS access lowered, if it was such
+    /// an access that met (or was batched), with its block and index.
+    one_half: HashMap<(usize, usize), u8>,
+    lds_batch: Option<(usize, usize, u8)>,
     /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
     every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
@@ -1931,6 +1941,12 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
             partial_active: None,
+            keep_free: keep_old::free_writes(p, x.st),
+            one_half: match x.native.io {
+                StageIo::Cs(cs) => lds_batch::one_half(p, x.st, cs.threads),
+                _ => HashMap::new(),
+            },
+            lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
         }
     }
@@ -5550,8 +5566,11 @@ impl<'a> Lower<'a> {
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
         let Some(new) = inst.write(reg) else { return };
+        // (no lane reads the old value where the guard is clear: [`keep_old`]; not with lanes
+        // past a dispatch count, whose guard is another)
+        let keep = guard.is_some() && !(self.partial_active.is_none() && self.keep_free.contains(&new));
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = match inst.read(reg).map(|o| self.i32_of(o)) {
                     Some(Ok(o)) => o,
                     // The validator refuses reads of undef.
@@ -6862,9 +6881,22 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
+        // A run of LDS accesses one half of the console wave makes, in one block, needs the
+        // host waves to meet before its first only ([`lds_batch`]): an access of the half the
+        // access before it in the block was of, which met (or was such an access itself), with
+        // no other LDS access lowered in between.
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop");
+        let half = if lds_access { self.one_half.get(&(b, i)).copied() } else { None };
+        let batched = half.is_some_and(|h| matches!(self.lds_batch, Some((pb, pi, ph)) if pb == b && pi < i && ph == h));
+        let mut met = false;
+        if !lds_access
+            && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
+        {
+            self.lds_batch = None;
+        }
         if self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
+            && lds_access
             && !self.lds_unordered.contains(&(b, i))
         {
             if self.lds_looped.contains(&(b, i)) {
@@ -6894,12 +6926,22 @@ impl<'a> Lower<'a> {
                         self.cur = self.order_waves(self.cur, self.reached_by_group());
                     }
                     self.lds_run = Some(write);
+                } else if batched {
+                    // (the run's first access met: the other half has made no LDS access since)
+                    met = true;
                 } else {
                     // the two host waves of a console wave meet before each LDS access: what the
                     // other half wrote is visible, and what it still reads is not overwritten
                     self.meet();
+                    met = true;
                 }
             }
+        }
+        if lds_access {
+            self.lds_batch = match half {
+                Some(h) if met => Some((b, i, h)),
+                _ => None,
+            };
         }
         let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
             self.uav_sync();

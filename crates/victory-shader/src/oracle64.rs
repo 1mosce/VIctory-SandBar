@@ -74,6 +74,13 @@ pub(crate) struct Run {
     pub memory: Memory,
     pub lds: Vec<u32>,
     pub steps: u64,
+    /// Lane values [`Poison`] spoilt.
+    pub spoilt: u64,
+    /// Runs of [`Poison::one_half`] instructions, and those with a lane of the other half.
+    pub halved: u64,
+    pub strays: u64,
+    /// What [`Poison::watch`] saw: (offset, wave, EXEC).
+    pub watched: Vec<(usize, usize, u64)>,
 }
 
 /// A program decoded for the model, by byte offset.
@@ -97,6 +104,34 @@ impl Program {
     }
 }
 
+/// Writes whose old value the lowering does not keep ([`crate::emit`]'s
+/// `VICTORY_GUARD_LIVENESS`), for checking that no lane reads it: at each instruction of `at`
+/// (by offset) the VGPRs listed get a value of no use (a hash) in the lanes it does not run
+/// that the per-lane program has there. Those are known to be there when they ran an
+/// instruction of the same IR block (`blocks`: the offsets the blocks start at) before it in
+/// this pass: only those are spoilt.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Poison {
+    pub at: HashMap<usize, Vec<u16>>,
+    pub blocks: std::collections::HashSet<usize>,
+    /// Instructions (by offset) that only lanes of one half of the wave may run (0: lanes
+    /// 0..31, 1: 32..63): a run counts the times one ran with a lane of the other half.
+    pub one_half: HashMap<usize, u8>,
+    /// Branches (by offset) a form of the program leaves out: they fall through.
+    pub fall: std::collections::HashSet<usize>,
+    /// At the writes of `at`, every lane outside EXEC spoilt (not only those of `blocks`): more
+    /// lanes than the per-lane program has there, so a run that still comes out the same
+    /// shows those too do not need the value.
+    pub every: bool,
+    /// With `every`: only these lanes of each wave (0: all), and, if set, only the wave of
+    /// this number in the group (for finding which lane's value is read).
+    pub only: u64,
+    pub wave: Option<usize>,
+    /// Lanes of each wave in EXEC at the instructions of `watch` (by offset), as the run
+    /// found them: (offset, wave, exec), the first few.
+    pub watch: Vec<usize>,
+}
+
 /// Lanes of one wave.
 struct Wave<'a> {
     p: &'a Program,
@@ -106,6 +141,25 @@ struct Wave<'a> {
     /// VGPR r of lane l at `r * lanes + l`.
     v: Vec<u32>,
     world: World,
+    poison: Option<&'a Poison>,
+    /// With `poison`: lanes that ran an instruction of the IR block since it began.
+    seen: u64,
+    /// With `poison`: lane values spoilt.
+    spoilt: u64,
+    /// With `poison`: runs of a [`Poison::one_half`] instruction, and those with a lane of the
+    /// other half.
+    halved: u64,
+    strays: u64,
+    /// This wave's number in its group, and what [`Poison::watch`] saw.
+    number: usize,
+    watched: Vec<(usize, usize, u64)>,
+}
+
+/// Where [`Wave::run_to`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    End,
+    Barrier,
 }
 
 const VGPRS: usize = 520;
@@ -476,28 +530,77 @@ impl<'a> Wave<'a> {
             scc: false,
             v: vec![0; VGPRS * if p.wave64 { 64 } else { 32 }],
             world,
+            poison: None,
+            seen: 0,
+            spoilt: 0,
+            halved: 0,
+            strays: 0,
+            number: 0,
+            watched: Vec::new(),
         }
     }
 
-    /// Runs to `s_endpgm`. `budget`: instructions before the run is given up.
-    fn run(&mut self, mem: &mut Memory, lds: &mut [u32], budget: u64) -> R<u64> {
-        let mut pc = 0usize;
-        let mut steps = 0u64;
+    /// Runs from `pc` to `s_endpgm` or past the next `s_barrier`; `budget` counts down.
+    fn run_to(&mut self, pc: &mut usize, mem: &mut Memory, lds: &mut [u32], budget: &mut u64) -> R<Stop> {
         loop {
-            steps += 1;
-            if steps > budget {
+            if *budget == 0 {
                 return Err("the instruction budget ran out".into());
             }
-            let i = *self.p.at.get(&pc).ok_or_else(|| format!("no instruction at {pc:#x}"))?;
+            *budget -= 1;
+            let at = *pc;
+            let i = *self.p.at.get(&at).ok_or_else(|| format!("no instruction at {at:#x}"))?;
             let inst = &self.p.list[i];
-            let next = pc + 4 * inst.words.len();
-            let name = inst.name().ok_or_else(|| format!("unknown opcode at {pc:#x}"))?;
+            let next = at + 4 * inst.words.len();
+            let name = inst.name().ok_or_else(|| format!("unknown opcode at {at:#x}"))?;
             let fields = inst.fields(self.p.wave64);
-            let jump = self.step(inst, name, &fields, next, mem, lds).map_err(|e| format!("{e} ({name} at {pc:#x})"))?;
+            let exec = self.exec();
+            if let Some(p) = self.poison {
+                if p.blocks.contains(&at) {
+                    self.seen = 0;
+                }
+                self.seen |= exec;
+                if p.watch.contains(&at) && self.watched.len() < 64 {
+                    self.watched.push((at, self.number, exec));
+                }
+                if let Some(&half) = p.one_half.get(&at) {
+                    let other = if half == 0 { 0xFFFF_FFFF_0000_0000u64 } else { 0xFFFF_FFFF };
+                    self.halved += 1;
+                    if exec & other != 0 {
+                        self.strays += 1;
+                    }
+                }
+            }
+            let mut jump = self.step(inst, name, &fields, next, mem, lds).map_err(|e| format!("{e} ({name} at {at:#x})"))?;
+            if self.poison.is_some_and(|p| p.fall.contains(&at)) && name.starts_with("s_cbranch") {
+                jump = Flow::Next;
+            }
+            if let Some(p) = self.poison
+                && let Some(regs) = p.at.get(&at)
+            {
+                let all = if self.lanes >= 64 { u64::MAX } else { (1u64 << self.lanes) - 1 };
+                let mut out = if p.every { all & !exec } else { self.seen & !exec };
+                if p.every && p.only != 0 {
+                    out &= p.only;
+                }
+                if p.wave.is_some_and(|w| w != self.number) {
+                    out = 0;
+                }
+                for l in (0..self.lanes).filter(|&l| out >> l & 1 != 0) {
+                    for &r in regs {
+                        let x = mix(self.world.seed ^ (at as u64) << 20 ^ (l as u64) << 10 ^ u64::from(r)) as u32;
+                        self.vw(r, l, x);
+                        self.spoilt += 1;
+                    }
+                }
+            }
             match jump {
-                Flow::Next => pc = next,
-                Flow::To(t) => pc = t,
-                Flow::End => return Ok(steps),
+                Flow::Next if name == "s_barrier" => {
+                    *pc = next;
+                    return Ok(Stop::Barrier);
+                }
+                Flow::Next => *pc = next,
+                Flow::To(t) => *pc = t,
+                Flow::End => return Ok(Stop::End),
             }
         }
     }
@@ -892,6 +995,24 @@ impl<'a> Wave<'a> {
                 let r = s32(self, 0)? >> 16 | s32(self, 1)? & 0xFFFF_0000;
                 put32(self, r);
             }
+            // the destination's bit (source & 31, & 63) set or cleared; SCC unchanged
+            "bitset0_b32" | "bitset1_b32" | "bitset0_b64" | "bitset1_b64" => {
+                let d = d.ok_or("a bit set's destination")?;
+                let wide = op.ends_with("64");
+                let bit = s32(self, 0)? & if wide { 63 } else { 31 };
+                let (lo, hi) = (self.sread(d), if wide { self.sread(d + 1) } else { 0 });
+                let mut x = u64::from(lo) | u64::from(hi) << 32;
+                if op.starts_with("bitset1") {
+                    x |= 1 << bit;
+                } else {
+                    x &= !(1u64 << bit);
+                }
+                if wide {
+                    put64(self, x);
+                } else {
+                    put32(self, x as u32);
+                }
+            }
             "bitcmp0_b32" | "bitcmp1_b32" => {
                 let b = s32(self, 0)? >> (s32(self, 1)? & 31) & 1;
                 self.scc = (b == 1) == (op == "bitcmp1_b32");
@@ -1277,6 +1398,30 @@ impl Wave<'_> {
                 self.vw(reg, lane, x);
                 return Ok(());
             }
+            // relative register moves: M0 added to the destination's number, the source's, or both
+            "v_movreld_b32" | "v_movrels_b32" | "v_movrelsd_b32" => {
+                let Some(Operand::Vector { reg: d, .. }) = v.dst else { return Err("a relative move's destination".into()) };
+                let m0 = self.s[M0 as usize] as u16;
+                let to = if name == "v_movrels_b32" { d } else { d.wrapping_add(m0) };
+                if usize::from(to) >= VGPRS {
+                    return Err("a relative move past the registers".into());
+                }
+                let active: Vec<usize> = (0..lanes).filter(|&l| self.on(l)).collect();
+                for l in active {
+                    let x = match v.src[0] {
+                        Operand::Vector { reg, .. } if name != "v_movreld_b32" => {
+                            let from = reg.wrapping_add(m0);
+                            if usize::from(from) >= VGPRS {
+                                return Err("a relative move past the registers".into());
+                            }
+                            self.vr(from, l)
+                        }
+                        ref op => self.lane_src(op, l, 0, false)?,
+                    };
+                    self.vw(to, l, x);
+                }
+                return Ok(());
+            }
             "v_permlanex16_b32" | "v_permlane16_b32" => {
                 let Some(Operand::Vector { reg: d, .. }) = v.dst else { return Err("a permute's destination".into()) };
                 let Operand::Vector { reg: s, .. } = v.src[0] else { return Err("a permute's source".into()) };
@@ -1627,8 +1772,20 @@ pub(crate) struct Dispatch {
     pub user: Vec<u32>,
 }
 
-/// Runs one thread group of `native` (a compute program of one wave a group) on `world`.
+/// Runs one thread group of `native` (a compute program) on `world`.
 pub(crate) fn run(native: &crate::native::NativeProgram, world: World, dispatch: &Dispatch, budget: u64) -> R<Run> {
+    run_with(native, world, dispatch, budget, None)
+}
+
+/// [`run`], with `poison` spoiling what the lowering need not keep. A group of several waves runs
+/// them in turn from one `s_barrier` to the next (wave 0 first), all on one LDS and memory.
+pub(crate) fn run_with(
+    native: &crate::native::NativeProgram,
+    world: World,
+    dispatch: &Dispatch,
+    budget: u64,
+    poison: Option<&Poison>,
+) -> R<Run> {
     let crate::native::StageIo::Cs(cs) = &native.io else {
         return Err("not a compute program".into());
     };
@@ -1637,40 +1794,69 @@ pub(crate) fn run(native: &crate::native::NativeProgram, world: World, dispatch:
     let lanes = if native.wave64 { 64 } else { 32 };
     let [tx, ty, tz] = cs.threads;
     let group = (tx * ty * tz) as usize;
-    if group > lanes {
-        return Err(format!("{group} threads: more than one wave a group"));
+    if group > 16 * lanes {
+        return Err(format!("{group} threads: more than 16 waves a group"));
     }
     let mut memory = Memory::default();
     let mut lds: Vec<u32> = (0..16384u64).map(|i| world.value(0x1D5, i)).collect();
-    let mut w = Wave::new(&p, world);
-    for (i, x) in dispatch.user.iter().enumerate().take(cs.user_sgprs().into()) {
-        w.s[i] = *x;
+    let mut waves = Vec::new();
+    for wave in 0..group.div_ceil(lanes) {
+        let mut w = Wave::new(&p, world);
+        w.number = wave;
+        w.poison = poison;
+        for (i, x) in dispatch.user.iter().enumerate().take(cs.user_sgprs().into()) {
+            w.s[i] = *x;
+        }
+        let (ids, info) = cs.system_sgprs();
+        for (k, s) in ids.iter().enumerate() {
+            if let Some(s) = s {
+                w.s[usize::from(*s)] = dispatch.group[k];
+            }
+        }
+        if let Some(s) = info {
+            w.s[usize::from(s)] = group as u32;
+        }
+        let mut exec = 0u64;
+        for l in 0..lanes {
+            let flat = wave * lanes + l;
+            if flat >= group {
+                break;
+            }
+            exec |= 1 << l;
+            let flat = flat as u32;
+            let (x, y, z) = (flat % tx, flat / tx % ty, flat / (tx * ty));
+            w.vw(0, l, x);
+            w.vw(1, l, y);
+            w.vw(2, l, z);
+        }
+        w.s[EXEC as usize] = exec as u32;
+        if lanes == 64 {
+            w.s[EXEC as usize + 1] = (exec >> 32) as u32;
+        }
+        w.s[M0 as usize] = u32::MAX;
+        waves.push((w, 0usize, false));
     }
-    let (ids, info) = cs.system_sgprs();
-    for (k, s) in ids.iter().enumerate() {
-        if let Some(s) = s {
-            w.s[usize::from(*s)] = dispatch.group[k];
+    let mut left = budget;
+    loop {
+        let mut live = 0;
+        for (w, pc, done) in &mut waves {
+            if *done {
+                continue;
+            }
+            match w.run_to(pc, &mut memory, &mut lds, &mut left)? {
+                Stop::End => *done = true,
+                Stop::Barrier => live += 1,
+            }
+        }
+        if live == 0 {
+            break;
         }
     }
-    if let Some(s) = info {
-        w.s[usize::from(s)] = group as u32;
-    }
-    let mut exec = 0u64;
-    for l in 0..group {
-        exec |= 1 << l;
-        let flat = l as u32;
-        let (x, y, z) = (flat % tx, flat / tx % ty, flat / (tx * ty));
-        w.vw(0, l, x);
-        w.vw(1, l, y);
-        w.vw(2, l, z);
-    }
-    w.s[EXEC as usize] = exec as u32;
-    if lanes == 64 {
-        w.s[EXEC as usize + 1] = (exec >> 32) as u32;
-    }
-    w.s[M0 as usize] = u32::MAX;
-    let steps = w.run(&mut memory, &mut lds, budget)?;
-    Ok(Run { memory, lds, steps })
+    let spoilt = waves.iter().map(|(w, ..)| w.spoilt).sum();
+    let halved = waves.iter().map(|(w, ..)| w.halved).sum();
+    let strays = waves.iter().map(|(w, ..)| w.strays).sum();
+    let watched = waves.iter().flat_map(|(w, ..)| w.watched.iter().copied()).collect();
+    Ok(Run { memory, lds, steps: budget - left, spoilt, halved, strays, watched })
 }
 
 /// The console programs refused today (no wave32 form under the wave-wide skip list), from a folder of `<hash>.compute.cdxil` containers

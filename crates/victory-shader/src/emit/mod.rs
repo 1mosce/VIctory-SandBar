@@ -87,6 +87,8 @@ mod card_cost_tests;
 mod census_tests;
 #[cfg(test)]
 mod folded_join_tests;
+#[cfg(test)]
+mod keep_old_tests;
 mod container;
 pub(crate) mod cost;
 #[cfg(all(test, windows))]
@@ -1084,6 +1086,28 @@ fn emit_strict(
             if !exact && skipped {
                 break;
             }
+            if !exact && !skipped && !wide_on && pair_first(c) && lower::pair::pair_allowed() {
+                // `VICTORY_PAIR_FIRST`: the pair form before folding, for the programs named
+                // ([`pair_first`]), on the same base as the pair form at the end of the ladder;
+                // a program it does not take goes on as without it.
+                let several = matches!(native.io, crate::native::StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
+                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep = if several && deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                if several && let Some(base) = bases.into_iter().flatten().next() {
+                    let again = widen(c, native, base, why, WidenMode::All, true);
+                    report("wave-wide branches, halves meeting on their own (VICTORY_PAIR_FIRST)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
+            }
             if !exact {
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
@@ -1573,6 +1597,39 @@ const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
 /// tiles of open water dark (#739). Folded it has no dark tiles: the boat mission played through
 /// that way on an RTX 4080 on 2026-11-29, with its doubles translated (`v_fma_f64` and the rest).
 const FOLDED_FIRST_BY_DEFAULT: &[&str] = &["TransmissionVolumetrics"];
+
+/// The tiled shadow programs (`CS_ShadowRenderTiledCascades`, `...CascadesAlpha` and
+/// `...Misc`, groups of 256): folded by default, at twice the work per host lane.
+const PAIR_FIRST_BY_DEFAULT: &[&str] = &["CS_ShadowRenderTiled"];
+
+/// Programs given the pair form (wave-wide branches, each console wave's two host waves
+/// meeting on their own, [`lower::pair`]) before folding: `VICTORY_PAIR_FIRST=1` names
+/// [`PAIR_FIRST_BY_DEFAULT`], `VICTORY_PAIR_FIRST=<text>,...` the programs holding one of the
+/// texts; unset, `0` or empty: none (off). Part of the translation: the shader cache keys on it.
+fn pair_first(c: &Container) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PAIR_FIRST.get() {
+        return on && container_holds(c, &pair_first_texts(Some(vec!["1".into()])));
+    }
+    static FIRST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let first = FIRST.get_or_init(|| pair_first_texts(env_texts("VICTORY_PAIR_FIRST")));
+    container_holds(c, first)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pair_first`] (on: the default programs), for its thread only.
+    pub(crate) static TEST_PAIR_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn pair_first_texts(set: Option<Vec<String>>) -> Vec<String> {
+    match set {
+        Some(t) if t == ["1"] => PAIR_FIRST_BY_DEFAULT.iter().map(|t| t.to_string()).collect(),
+        Some(t) if t == ["0"] => Vec::new(),
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
 
 /// The texts of a comma-separated list in the environment variable `name`, if it is set.
 fn env_texts(name: &str) -> Option<Vec<String>> {
