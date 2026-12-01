@@ -1,7 +1,7 @@
 # Troubleshooting
 
 The questions asked most often in the issues, with the answers given there.
-Before opening a new issue at `https://github.com/remijn/VIctory-SandBar`, update to the latest
+Before opening a new issue at `https://github.com/SandBar-developer/VIctory-SandBar`, update to the latest
 release (or build the latest `main`) and look for your error below. Many crashes reported on older releases are
 already fixed.
 

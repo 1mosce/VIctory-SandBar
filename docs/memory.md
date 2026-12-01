@@ -307,7 +307,7 @@ lines for both) are the layer's own behaviour from before; `VICTORY_SUBMIT_FRAME
 is stricter still (the present waits until its own frame is sent). Turning
 one off is the first thing to try if you suspect the memory model for a
 problem, one switch at a time, and say which one made the difference when you
-report it at `https://github.com/remijn/VIctory-SandBar`.
+report it at `https://github.com/SandBar-developer/VIctory-SandBar`.
 
 The script launcher `scripts\play-nvidia.ps1` starts `victory run` with its
 own list of settings, which does **not** include the memory model. To try it

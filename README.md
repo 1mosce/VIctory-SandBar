@@ -95,7 +95,7 @@ only.
 ## Reporting a problem
 
 Report problems, send pull requests and ask questions at VIctory-SandBar's own
-repository, `https://github.com/remijn/VIctory-SandBar`, after searching its
+repository, `https://github.com/SandBar-developer/VIctory-SandBar`, after searching its
 open and closed issues. If you suspect the memory model, turn its switches off
 one at a time (see
 [docs/memory.md](docs/memory.md#defaults-and-turning-one-off)) and say which
