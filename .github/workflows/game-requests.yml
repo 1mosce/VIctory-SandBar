@@ -27,7 +27,7 @@ jobs:
           script: |
             // RULES-START
             // What the game itself is called in a request: a dump, its files, the 200+ GB download, the leak.
-            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|gta ?(?:vi|6)\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|game_scarlett_master|scarlett exe|(?:main|retail|original|xbox|console|real) (?:game )?exe(?:cutable)?\b|game ?exe(?:cutable)?\b|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
+            const GAME = String.raw`(?:(?:my |your |the |a |an |own |game |full |whole )*(?:dump|dumps|dumped files)\b|game ?files?\b|game ?build\b|the game\b(?! (?:to|running|working|started|launch|start|run|work))|torrents?\b|magnet\b|cyber ?le[ae]ks?\b|\b\d{3} ?gb\b|game_scarlett_master|scarlett exe|(?:main|retail|original|xbox|console|real) (?:game )?exe(?:cutable)?\b|game ?exe(?:cutable)?\b|official exe(?:cutable)?\b|xvc\b|the (?:iso|rom)\b)`;
             const ASKS = [
               // where/how ... get/find/download ... <game>
               new RegExp(String.raw`\b(?:where|how)\b[^.?!\n]{0,25}?\b(?:get|find|download|obtain|grab|buy|acquire)\b[^.?!\n]{0,15}?` + GAME, 'i'),

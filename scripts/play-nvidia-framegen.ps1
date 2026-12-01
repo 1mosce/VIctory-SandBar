@@ -77,10 +77,10 @@ function Test-DlssFrameGenCard([string]$name) {
     return [bool]($u -match 'RTX\s*(40|50)\d\d(?!\d)')
 }
 $gpuName = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'NVIDIA' } | Select-Object -First 1).Name
-# Which frame generation is asked for: GTA6_FG_TYPE, then what was last chosen in the F1 menu, which wins
+# Which frame generation is asked for: NVIDIA_FG_TYPE, then what was last chosen in the F1 menu, which wins
 # because play-nvidia.ps1 reads that same file over anything passed to it.
 $fgType = 'auto'
-if ($env:GTA6_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:GTA6_FG_TYPE }
+if ($env:NVIDIA_FG_TYPE -in 'auto', 'dlss', 'fsr') { $fgType = $env:NVIDIA_FG_TYPE }
 $menuFile = Join-Path $repo 'victory-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     foreach ($line in Get-Content -LiteralPath $menuFile) {
@@ -188,14 +188,14 @@ Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open
 $env:VICTORY_GAME_DIR = $GameDir
 $ErrorActionPreference = 'Continue'
 # foxhound reads these but play-nvidia.ps1 does not set them: AnyXboxX's worker pools for 16/24+ logical CPUs
-# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. GTA6_NO_TUNE=1: leave them out.
+# (measured on an RTX 4070 SUPER: heavy scenes +22-29 %) and Vice-Tay's placed order. NVIDIA_NO_TUNE=1: leave them out.
 $cpus = [Environment]::ProcessorCount
 $more = @{ VICTORY_PLACED_ORDER = '1' }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
 # Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
 if (($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4' }
-if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: default settings (no pool or placed-order tuning).' }
+if ($env:NVIDIA_NO_TUNE -eq '1') { $more = @{}; Write-Host 'NVIDIA_NO_TUNE=1: default settings (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($FaceMeshFix) {
     $more.VICTORY_LEAVE_OUT = $HEAT_HAZE_HASH
@@ -203,10 +203,10 @@ if ($FaceMeshFix) {
 }
 $opts.More = $more
 # RTX 50 cards do multi frame generation: 4x there (the layer asks the driver and gives no more than it does).
-# GTA6_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x, and FSR 3 gives 2x whatever is asked.
+# NVIDIA_FRAMEGEN_X=2..6 overrides. RTX 40 stays at 2x, and FSR 3 gives 2x whatever is asked.
 $opts.FgType = $fgType
 if ($opts.FrameGen) {
-    if ($env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:GTA6_FRAMEGEN_X }
+    if ($env:NVIDIA_FRAMEGEN_X -match '^[2-6]$') { $opts.FrameGenX = [int]$env:NVIDIA_FRAMEGEN_X }
     elseif ($gpuName -match 'RTX\s*50\d\d') { $opts.FrameGenX = 4 }
     $fgx = if ($opts.FrameGenX) { $opts.FrameGenX } else { 2 }
     if ($needsFsr) { $fgx = 2 }

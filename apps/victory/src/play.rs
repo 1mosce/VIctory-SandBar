@@ -2113,13 +2113,13 @@ mod tests {
     fn the_verbatim_prefix_goes_and_a_share_keeps_its_server() {
         let plain = |p: &str| without_verbatim_prefix(Path::new(p));
         assert_eq!(
-            plain(r"\\?\C:\Games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"C:\Games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\C:\Games\NVIDIA\game_scarlett_master.exe"),
+            Path::new(r"C:\Games\NVIDIA\game_scarlett_master.exe")
         );
         // What `canonicalize` gives a title on a network share or mapped drive: still a share.
         assert_eq!(
-            plain(r"\\?\UNC\nas\games\GTA6\game_scarlett_master.exe"),
-            Path::new(r"\\nas\games\GTA6\game_scarlett_master.exe")
+            plain(r"\\?\UNC\nas\games\NVIDIA\game_scarlett_master.exe"),
+            Path::new(r"\\nas\games\NVIDIA\game_scarlett_master.exe")
         );
         assert_eq!(
             plain(r"D:\dump\game_scarlett_master.exe"),
