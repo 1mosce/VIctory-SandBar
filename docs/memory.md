@@ -189,6 +189,35 @@ list close.
 Do **not** combine `VICTORY_COMING_AT_SUBMIT` with `VICTORY_SUBMIT_SPLIT`:
 together they glitched.
 
+### Submit frames: the title may present a frame ahead
+
+`VICTORY_SUBMIT_FRAMES=2` and `VICTORY_SUBMIT_DEPTH=128`
+(`crates/victory-gpu/src/queue/behind.rs`; defaults of `victory play` since
+commit `401d7eaf`).
+
+The layer's submitting thread works through a line of the title's
+submissions. With the layer's own default (`VICTORY_SUBMIT_FRAMES=1`), the
+title's present waited until at most one present was in that line, so the
+title could not fill a frame while the layer prepared the one before and the
+card rendered the one before that: **11.8 ms a frame** of waiting at presents.
+
+Under the console's rule the title keeps what a submission reads until its
+own fence says the card is done, and the layer's preparing always runs
+before the card reads. So the title may run one frame further ahead, paced
+by its own fences, with room in the line for it (`VICTORY_SUBMIT_DEPTH=128`:
+two frames' submissions are about 88; the layer's own default is 64).
+
+Measured (RTX 3080, Series S, a plain `victory play` start with the other
+defaults on):
+
+- the title's wait at presents: **11.8 ms → 0** a frame;
+- the card's idle time between submissions: **18.3 ms → 8.1 ms** a frame;
+- the image held;
+- the frame rate unchanged within noise.
+
+What each present waits on now is mostly the title's own threads (about
+28 ms of a ~35 ms frame in a timeline), not the layer's.
+
 ### The process-memory walk is off
 
 `VICTORY_PROCESS_MEMORY=1` asks for it (`crates/victory-gpu/src/procmem.rs`).
@@ -243,6 +272,8 @@ VICTORY_LAND_IN_PLACE=2
 VICTORY_POOL_MIRROR=1277
 VICTORY_NO_GUARDS=1
 VICTORY_COMING_AT_SUBMIT=1
+VICTORY_SUBMIT_FRAMES=2
+VICTORY_SUBMIT_DEPTH=128
 ```
 
 A `play` start clears every `VICTORY_*` variable from its environment (except
@@ -256,8 +287,14 @@ wins over the default in either of these ways:
   `VICTORY_HOME`): `VICTORY_POOL_MIRROR=0`. A line with an empty value,
   `VICTORY_POOL_MIRROR=`, removes the default instead.
 
-`0` turns each of the eight off. Turning one off is the first thing to try if
-you suspect the memory model for a problem, one switch at a time.
+`0` turns each of the first eight off. The submit frames are numbers, not
+on/off: `VICTORY_SUBMIT_FRAMES=1` and `VICTORY_SUBMIT_DEPTH=64` (or empty
+lines for both) are the layer's own behaviour from before; `VICTORY_SUBMIT_FRAMES=0`
+is stricter still (the present waits until its own frame is sent). Turning
+one off is the first thing to try if you suspect the memory model for a
+problem, one switch at a time. A problem that stays with all of them off is
+not this fork's: report it to
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues).
 
 The script launcher `scripts\play-nvidia.ps1` starts `victory run` with its
 own list of settings, which does **not** include the memory model. To try it
@@ -267,7 +304,8 @@ there, add the switches with `-More`:
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More @{
   VICTORY_CARD_POOLS='185:38:47'; VICTORY_HEAP_HOOKS='1'; VICTORY_CARD_FILLS='1'
   VICTORY_ARENA_UPLOAD='1'; VICTORY_LAND_IN_PLACE='2'; VICTORY_POOL_MIRROR='1277'
-  VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1' }
+  VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1'
+  VICTORY_SUBMIT_FRAMES='2'; VICTORY_SUBMIT_DEPTH='128' }
 ```
 
 `VICTORY_MEMORY_MODEL=optimistic` (for `victory run`) sets only the first part
@@ -284,24 +322,37 @@ other PCs.
   the unattended bench script with `victory play` settings; measured 20-50 s
   after the world appears.
 
-| | Before (`victory play`, before the fork's defaults) | Fork defaults | Fork defaults, process-memory walk off (current) |
-|---|---|---|---|
-| Frame rate | 21.7-22.7 fps | 23.0 fps | **24.1 fps** |
-| 1% low | about 10-12 fps | 12.0 fps | **13.9 fps** |
-| Card busy | about 70% | 92.8% | about 93% |
-| Preparing on the submitting thread (median) | about 36-43 ms | 32.4 ms | **30.6 ms** |
+| | Before (`victory play`, before the fork's defaults) | Fork defaults (latest runs, the current defaults) |
+|---|---|---|
+| Frame rate | 21.7-22.7 fps | **22.4-24.1 fps** |
+| 1% low | about 10 fps | **about 11-14 fps** |
+| Card busy | about 70% | about 88-94% |
+
+Single runs along the way, before the submit frames: the fork's defaults
+first gave 23.0 fps (1% low 12.0, card busy 92.8%, preparing on the
+submitting thread 32.4 ms median against about 36-43 ms before); with the
+process-memory walk off, 24.1 fps (1% low 13.9, about 93%, 30.6 ms). The
+submit frames left the frame rate the same within noise (see their section).
 
 The title's own threads, measured when `VICTORY_NO_GUARDS` and
 `VICTORY_COMING_AT_SUBMIT` were added (pool mirror on, same machine):
 
 - waiting for the guards: **22 ms → 0.1 ms** a frame;
-- waiting at the title's list close: **12.4 ms → 0.2 ms** a frame.
+- waiting at the title's list close: **12.4 ms → 0.2 ms** a frame;
+- and, with the submit frames, waiting at presents: **11.8 ms → 0** a frame.
 
 Other single measurements on the same machine are in the sections above
 (descriptor heap 35 ms → 1.3 ms; constant fills 37 ms; landing ~6 ms).
 
-The frame now rests on the layer's submitting thread and on the card, not on
-waits the layer puts on the title.
+Title thread priorities: `victory play` keeps the layer's default (the
+title's idle-priority threads raised to below normal), while
+`scripts\play.ps1` sets `VICTORY_TITLE_PRIORITIES=0` (as the title asks). One
+run with the layer's default measured 23.2 fps against 22.4-22.5 fps with
+`=0`, within noise.
+
+The layer no longer holds the title back: what each present waits on is
+mostly the title's own threads, and the rest of the frame rests on the
+layer's submitting thread and on the card.
 
 ## Known limits and open work
 
@@ -315,9 +366,9 @@ waits the layer puts on the title.
   `XMemMapPhysicalPages` is remapped about 520 times a second, and still goes
   through the shadow. Planned: a page-table mirror, with card tiles per
   physical page and a fault on the first write.
-- **The title is held at each present** until the frame before has been sent
-  by the submitting thread (`VICTORY_SUBMIT_FRAMES`, 1 by default). A value of
-  2 is being tested.
+- **The title's own threads now set the pace**: with the submit frames, about
+  28 ms of a ~35 ms frame is the present waiting on them (one timeline), so
+  the frame rate did not rise with the title's waits gone.
 - **`/HIGHENTROPYVA:NO`** puts the layer's own memory among the title's. The
   Series S profile was unaffected in six runs; the Series X profile's 6.5 GB
   heap found its address window fragmented.

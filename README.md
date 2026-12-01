@@ -46,24 +46,34 @@ cheaper way for each region of title memory:
   (`VICTORY_CARD_FILLS=1`), **land in place** (`VICTORY_LAND_IN_PLACE=2`),
   **no guards** (`VICTORY_NO_GUARDS=1`) and the **heap pass at submit**
   (`VICTORY_COMING_AT_SUBMIT=1`).
+- **Submit frames** (`VICTORY_SUBMIT_FRAMES=2`, `VICTORY_SUBMIT_DEPTH=128`):
+  the title may present one frame ahead of the layer's line of submissions,
+  paced by its own fences as on the console, instead of waiting at each
+  present for the frame before to be sent.
 
 All of these are defaults of `victory.exe` (`victory play`, or a double click).
-The script launcher `scripts\play-nvidia.ps1` does not set them. Any one can be
-turned off with `--set NAME=0` or a `NAME=0` line in `victory-settings.txt`.
+The script launcher `scripts\play-nvidia.ps1` does not set them. Any memory
+switch can be turned off with `--set NAME=0` or a `NAME=0` line in
+`victory-settings.txt`; the submit frames go back to the layer's own
+`VICTORY_SUBMIT_FRAMES=1` and `VICTORY_SUBMIT_DEPTH=64`.
 How it all works, the full measurements and what is still open:
 **[docs/memory.md](docs/memory.md)**.
 
 Measured on one PC (RTX 3080 10 GB, Series S profile, 1280x720, no ray
 tracing, DLSS or frame generation, diagnostics build, unattended runs in one
-scene, 20-50 s after the world appears):
+scene, 20-50 s after the world appears); the range is over several runs:
 
 | | Before | Now |
 |---|---|---|
-| Frame rate | 21.7-22.7 fps | 24.1 fps |
-| 1% low | about 10-12 fps | 13.9 fps |
-| Card busy | about 70% | about 93% |
-| Preparing on the submitting thread (median) | about 36-43 ms | 30.6 ms |
+| Frame rate | 21.7-22.7 fps | 22.4-24.1 fps |
+| 1% low | about 10 fps | about 11-14 fps |
+| Card busy | about 70% | about 88-94% |
+| Preparing on the submitting thread (median) | about 36-43 ms | 30.6-32.4 ms (measured before the submit frames) |
 | The title's waits on guards / at list close | 22 ms / 12.4 ms a frame | 0.1 ms / 0.2 ms |
+
+The submit frames took the title's wait at presents from 11.8 ms a frame to
+none and the card's idle time between submissions from 18.3 to 8.1 ms a
+frame, with the image held; the frame rate stayed the same within noise.
 
 Known problems with the memory model: some faces and textures can still load
 gray (likely VRAM pressure on a 10 GB card), and it has been tested on one card
@@ -71,6 +81,21 @@ only. A card pools start needs resizable BAR on; without it the log says so
 and that part is made as before.
 
 ## Reporting a problem
+
+**Most problems belong upstream.** VIctory-SandBar only adds the memory model
+above; crashes, broken graphics, DLSS, frame generation, the F1 menu, input,
+launchers and everything else are VIctory-NVIDIA's. Report those at
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA/issues),
+after searching its open and closed issues, and send pull requests there too.
+
+**Only problems with this fork's memory model belong here**: ones that go
+away when the memory switches are off (see
+[docs/memory.md](docs/memory.md#defaults-and-turning-one-off); try them one at
+a time and say which one made the difference). Report those at
+`<SandBar repository URL>` once this repository is published. If the problem
+stays with every memory switch off, it is not SandBar's: report it upstream.
+
+Either way:
 
 > Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -89,10 +114,6 @@ and that part is made as before.
 >
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
-
-Problems that go away when the memory switches are off (see
-[docs/memory.md](docs/memory.md#defaults-and-turning-one-off)) belong to this
-fork: report them here, not to VIctory-NVIDIA. Say whether you tried that.
 
 ## Frame generation: what your card supports
 
