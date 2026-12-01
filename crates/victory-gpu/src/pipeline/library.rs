@@ -1443,15 +1443,18 @@ fn note_live(name: &HSTRING, pso: &ID3D12PipelineState) {
 }
 
 /// The library is rebuilt at the end of a title's run once it is larger
-/// than this (`VICTORY_LIBRARY_KEEP_MB`, 1024; 0: never, it grows as
-/// before). The host's library has no way to take a pipeline out, and
+/// than this (`VICTORY_LIBRARY_KEEP_MB`, 3072; 0: never, it grows as
+/// before). Not 1024: a library made whole by PRELOAD SHADERS is about
+/// 1.2 GB, and rebuilt at the first exit from the pipelines that run used it
+/// went to some 170 MB, so the next run made 200-400 pipelines again in play
+/// (#4620: the preload undone at every exit). The host's library has no way to take a pipeline out, and
 /// every change of a translation stores its pipelines under new names
 /// beside the old ones: the library of an RTX run of 2026-11-28 held
 /// 80,703 pipelines in 4.78 GB, of which the run loaded 986.
 fn keep_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+        std::env::var("VICTORY_LIBRARY_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(3072) << 20
     })
 }
 
