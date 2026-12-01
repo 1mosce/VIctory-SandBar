@@ -1,0 +1,75 @@
+title: "[build feedback] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Feedback on a release or test build. One post per PC is enough; edit it if you test more.
+        Describe problems in words and attach the log. Add a screenshot only when the fault is visual and hard to describe, cropped to the fault. Please don't attach gameplay or cutscene videos.
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The BUILD line on the stats panel, or the release tag.
+      placeholder: v2026.12.01.01-test
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card, video memory and driver
+      placeholder: RTX 4070 12 GB, driver 621.40
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: RAM and page file
+      placeholder: 32 GB, page file 16-32 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Compared with the previous release
+      options:
+        - Better
+        - Same
+        - Worse
+        - Mixed
+    validations:
+      required: true
+  - type: dropdown
+    id: framegen
+    attributes:
+      label: Frame generation
+      options:
+        - "Off"
+        - DLSS
+        - FSR 3
+        - MFG Unlocker / other mod
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Preset, console, resolution, DLSS mode, ray tracing
+      placeholder: HIGH, Series X, 1080 to 1440, DLSS quality, ray tracing off
+    validations:
+      required: true
+  - type: dropdown
+    id: first
+    attributes:
+      label: Was this the first start of this build (shaders still compiling)?
+      options:
+        - "No, shaders were ready"
+        - "Yes, first start"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you saw
+      description: Frame rate, anything that looks wrong (where, when), crashes. Attach the newest file from %LOCALAPPDATA%\victory\logs.
+    validations:
+      required: true
