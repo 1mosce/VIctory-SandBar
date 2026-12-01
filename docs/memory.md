@@ -1,0 +1,343 @@
+# Memory: one console memory on a PC with two
+
+This page explains how VIctory-SandBar places the title's memory on a PC with
+an NVIDIA card, why, and what it measured. It is written for players who want
+to know what the defaults do and for contributors from the other VIctory forks
+who want to compare or port the work.
+
+Every switch named here is a `VICTORY_*` environment variable read by the
+layer. The code and its commit messages are the authority; the module docs
+named in each section give the details and the evidence.
+
+## The problem
+
+The console has **one memory** that its CPU and GPU share. The title writes a
+buffer with the CPU and the GPU reads the same bytes at the same address; the
+GPU writes a result and the CPU reads it back from the same place. Nothing is
+copied.
+
+On a PC the title's memory is system RAM, and the card's memory (VRAM) is on
+the other side of PCIe. To make the title's GPU work run, the layer has
+historically kept a **shadow**:
+
+- **Host copies** of title memory on the card (or in memory the card can
+  read), one per buffer, view or texture the title uses.
+- **Refreshes** before each submission, so the copies show what the title's CPU
+  wrote. To find what changed, the layer used Windows' **write watch**,
+  **guards** (pages made read-only, so that a write faults and is noted, then
+  opened again) and **compares** of copies against title memory.
+- **Copy-backs**: what shaders wrote is snapshotted, compared and **landed**
+  back into title memory, so the title's CPU can read it.
+
+That is correct, but it costs:
+
+- CPU time on the layer's submitting thread, which prepares every submission;
+- waits on the title's own threads (guard faults, the guards' lock, the wait at
+  the title's list close);
+- VRAM for the copies;
+- PCIe traffic both ways.
+
+The fork assumes the console's rule, which it measured on this title (RTX
+3080, Series S profile, 2026-12-01; `crates/victory-gpu/src/memory_model.rs`):
+
+- the title writes what a submission reads **before** it submits it (of what
+  submissions read, about 98% is not written between the send and the title
+  being told; the rest is rings and streaming);
+- the title reads what the GPU wrote **only after** that work's fence;
+- the title reads back very little of what the card writes (about one landed
+  page in 490 a frame).
+
+With that rule, most regions of title memory do not need to be watched or
+compared at all: what changed can be found once per submission, or is told by
+whoever wrote it.
+
+## What the fork does, region by region
+
+### Card pools: the title's stores are the upload
+
+`VICTORY_CARD_POOLS=185:38:47` (`crates/victory-gpu/src/cardpool.rs`, with
+`crates/victory-hle/src/modules/xmem.rs` and `crates/victory-gpu/src/shadow.rs`).
+
+The title makes all its GPU memory while it loads. One reservation of
+**185 MiB** holds the 174 MiB buffer its instance-culling programs, constant
+ring and indirect arguments live in. The title splits it at fixed offsets
+into parts with different memory kinds. Card pools split it the same way:
+
+- the **38 MiB lead** stays in PC memory. It holds the title's descriptor
+  heap, which the layer reads at every draw while recording lists. A CPU load
+  from card memory costs about 540 ns against about 0.2 ns from PC memory;
+  with the heap on the card the game ran at 4 fps.
+- the next **47 MiB**, write-combined memory the title's CPU writes and does
+  not read, is a D3D12 **GPU upload heap** (`D3D12_HEAP_TYPE_GPU_UPLOAD`):
+  card memory mapped for the CPU through the **resizable BAR**. The heap is
+  placed at the title's own address, so the title's CPU stores go straight
+  into VRAM. **Its stores are the upload**: no copy, no write watch, no guard,
+  no compare.
+- the **100 MiB back**, cached memory, stays in PC memory; its copy for the
+  GPU is in a second heap of card memory.
+
+The driver gives each heap its address range when it is made, from the bottom
+up; the layer makes the heap and reserves the PC parts right before and behind
+it. This only works with high-entropy address randomisation off: `victory.exe`
+is linked with `/HIGHENTROPYVA:NO` (`apps/victory/build.rs`). With it on, the
+driver's ranges lie above 2^40, outside the title's window, and card pools are
+not made (the log says so).
+
+Card pools need a resizable BAR and a driver that offers GPU upload heaps.
+Without them the log says `card pools: no heap in the card's memory mapped for
+the CPU` and the reservation is made as before.
+
+This is the idea the fork is named after: a stretch of memory between CPU and
+GPU that both reach directly.
+
+### Card fills
+
+`VICTORY_CARD_FILLS=1` (`crates/victory-gpu/src/host/card_fills.rs`).
+
+Constant buffer views that read out of the card pools are copied by the card
+into a ring of the list's, not read by the CPU: about 3,500 such fills a frame
+read by the CPU from the card part cost 37 ms.
+
+### Heap hooks: the descriptor heap is never read back
+
+`VICTORY_HEAP_HOOKS=1` (`crates/victory-gpu/src/heap_hooks.rs`; the sites
+are found at load by `victory_loader::heap_sites`).
+
+Every store the title makes into its descriptor heap is hooked when the title
+is loaded, and so are its `memcpy`, `memmove` and `memset` and the layer's own
+record writes. A hooked write notes which **32-byte descriptor records** it
+wrote. The heap's sync reads and makes only those records; it never reads the
+heap back to find what changed. With the heap in the card pools' lead, reading
+it whole cost **35 ms a frame**; with the hooks, **1.3 ms**.
+
+The hooks also tell the write watch the **4 KiB parts** they wrote instead of
+whole 64 KiB blocks (`VICTORY_HEAP_HOOKS_PARTS`, on with the hooks;
+`=0` goes back to blocks): copies over the heap took 8.5 MB a frame for 1.6 MB
+changed before that.
+
+The heap's own addresses stay guarded: a write no hook took is caught there
+and traced (`heap-writers.tsv`).
+
+### Pool mirror: the 1277 MiB pool in reserved card buffers
+
+`VICTORY_POOL_MIRROR=1277` (`crates/victory-gpu/src/arena/mirror.rs`,
+`crates/victory-gpu/src/host/arena_uploads.rs`).
+
+The title's **1277 MiB write-combined GPU pool** cannot simply be placed in
+card memory like the card pools: the title's CPU reads it a lot, and with it
+in the card's memory the title's streaming thread ran about six times longer.
+So the pool stays in PC memory, and a mirror of it lives on the card:
+
+- one **reserved buffer** per 1 GiB window; its 64 KiB **tiles get memory
+  when first used** (a buffer, view or texture over them is made). Buffers and
+  views over the pool are copies placed over the mirror.
+- **CPU writes** are found by **one write-watch sweep per submission**, plus
+  the writers' notices, and sent up in **one batched copy list** that runs
+  before the submission's own lists.
+- **Shader writes** go back by a **compare on the card**: the ranges a
+  submission declares are copied on the card before its lists, and a compute
+  pass after them packs only the **256-byte blocks that differ**, each with a
+  mask of the dwords that differ, into memory the CPU reads. The **relay
+  thread lands** those dwords into title memory **before the title's fence**
+  is signalled. Landing tells the texture readers, so textures over those pages
+  are refreshed.
+
+The copy-back is recorded off the hot path, with buffers and lists reused:
+its time on the submitting thread went from 6.4-10.7 ms to 1.3-1.5 ms a frame.
+The kept buffers cost about 400 MB more VRAM.
+
+### Arena upload-on-write: the 16 GiB arena refreshed by notices
+
+`VICTORY_ARENA_UPLOAD=1` (`crates/victory-gpu/src/arena.rs`).
+
+The title reserves one **16 GiB GPU arena** and maps physical pages into it.
+No CPU writes there (it took no guard fault at all); what changes it is told
+by its writers: DirectStorage, file reads, page remaps, Bink video frames and
+the layer's own copies. With this switch the arena is taken out of the guards
+and the write watch, and its copies are refreshed only from those notices,
+exactly the bytes written. Before, 64 KiB guard blocks made refreshes copy
+14-19 MB a frame for 3-4.5 MB changed. A page of the arena that is also
+mapped at another address is watched there.
+
+`VICTORY_ARENA_UPLOAD_CHECK=1` (off) compares a sample of the copies with
+title memory every 5 s, to find a writer that tells nothing.
+
+### Land in place: no landing for memory the title reads back
+
+`VICTORY_LAND_IN_PLACE=2` (`crates/victory-gpu/src/inplace.rs`).
+
+Cached GPU-writable memory the title reads back is opened as a host heap over
+the title's own pages (`OpenExistingHeapFromAddress1`, `ID3D12Device13`), so
+the GPU writes it in place over PCIe and there is nothing to land. That saved
+about 6 ms a frame behind each present. `1` covers private memory; `2` adds
+page-pool views.
+
+### No guards, and the heap pass at submit
+
+`VICTORY_NO_GUARDS=1` (`crates/victory-gpu/src/watch.rs`) and
+`VICTORY_COMING_AT_SUBMIT=1` (`crates/victory-gpu/src/host.rs`).
+
+Guards are kept only on the descriptor heaps and on the card pools'
+reservation (whose PC parts only the guards keep up to date). Everywhere else
+a write is known only when its writer tells it or the per-submission sweep
+finds it, which is the console's rule. The title's threads no longer wait on
+guard faults or the guards' lock.
+
+The descriptor heap pass is waited for at submission instead of at the title's
+list close.
+
+Do **not** combine `VICTORY_COMING_AT_SUBMIT` with `VICTORY_SUBMIT_SPLIT`:
+together they glitched.
+
+### The process-memory walk is off
+
+`VICTORY_PROCESS_MEMORY=1` asks for it (`crates/victory-gpu/src/procmem.rs`).
+
+The `process memory:` log line walked the whole address space with
+`VirtualQuery` every five seconds. With the title's ~38,000 views and 50 GB
+committed, a walk outlasted the five seconds, so its thread took a core all
+the time. It is now off unless asked for, as the other diagnostics are.
+
+## Where each region lives
+
+| Title memory | Size | Where it lives with the fork's defaults | How the card sees CPU writes | How the CPU sees GPU writes |
+|---|---|---|---|---|
+| Card pools: lead (descriptor heap) | 38 MiB | PC memory, with a copy for the GPU | heap hooks tell the records written; guards on the heap | as before (compare and landing) |
+| Card pools: write-combined part | 47 MiB | **card memory, mapped for the CPU through the BAR** | the title's stores are already there | (title does not read it) |
+| Card pools: cached back | 100 MiB | PC memory, with a copy in card memory | guards and refresh, as before | as before (compare and landing) |
+| Write-combined GPU pool | 1277 MiB | PC memory, **mirrored** in reserved card buffers | one write-watch sweep and batched upload per submission | card-side compare, packed diffs landed by the relay thread |
+| GPU arena | 16 GiB reserved | PC memory, with copies for the GPU | refreshed from the writers' notices only | (title does not read it back) |
+| Cached GPU memory the title reads back | varies | PC memory, **opened in place** as a host heap | (the card reads it in place) | the GPU writes it in place, nothing to land |
+| The rest | | PC memory, with copies for the GPU (the shadow) as before | write watch and refresh at submission | compare and landing as before |
+
+```
+        title's CPU                                        the card (GPU)
+  ┌──────────────────────┐                         ┌──────────────────────────┐
+  │ PC memory (RAM)      │                         │ VRAM                     │
+  │                      │   stores, via the BAR   │                          │
+  │  card pools' 47 MiB ─┼────────────────────────►│ GPU upload heap          │
+  │  (mapped from VRAM)  │                         │  (same address as title) │
+  │                      │  sweep + batched upload │                          │
+  │  1277 MiB pool ──────┼────────────────────────►│ pool mirror (tiles)      │
+  │                ◄─────┼─────────────────────────┤  packed diffs landed     │
+  │                      │  notices → refresh      │                          │
+  │  16 GiB arena ───────┼────────────────────────►│ arena copies             │
+  │                      │                         │                          │
+  │  cached read-back  ◄─┼──── GPU writes in place over PCIe (no landing)     │
+  │  descriptor heap ────┼─ hooked records ───────►│ host descriptor heap     │
+  └──────────────────────┘                         └──────────────────────────┘
+```
+
+## Defaults, and turning one off
+
+All of these are defaults of **`victory play`**, which is also what
+`victory.exe` does when started with no command (a double click):
+`apps/victory/src/play.rs`, `SETTINGS`:
+
+```
+VICTORY_CARD_POOLS=185:38:47
+VICTORY_HEAP_HOOKS=1
+VICTORY_CARD_FILLS=1
+VICTORY_ARENA_UPLOAD=1
+VICTORY_LAND_IN_PLACE=2
+VICTORY_POOL_MIRROR=1277
+VICTORY_NO_GUARDS=1
+VICTORY_COMING_AT_SUBMIT=1
+```
+
+A `play` start clears every `VICTORY_*` variable from its environment (except
+paths and a few input settings) before it puts its settings in, so **a
+variable set in your shell does not reach it**. A switch you set explicitly
+wins over the default in either of these ways:
+
+- on the command line: `victory.exe play "D:\Games\MyDump\game_scarlett_master.exe" --set VICTORY_POOL_MIRROR=0`
+  (Steam launch options take the same `--set`);
+- a line in `%LOCALAPPDATA%\victory\victory-settings.txt` (or under
+  `VICTORY_HOME`): `VICTORY_POOL_MIRROR=0`. A line with an empty value,
+  `VICTORY_POOL_MIRROR=`, removes the default instead.
+
+`0` turns each of the eight off. Turning one off is the first thing to try if
+you suspect the memory model for a problem, one switch at a time.
+
+The script launcher `scripts\play-nvidia.ps1` starts `victory run` with its
+own list of settings, which does **not** include the memory model. To try it
+there, add the switches with `-More`:
+
+```powershell
+scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More @{
+  VICTORY_CARD_POOLS='185:38:47'; VICTORY_HEAP_HOOKS='1'; VICTORY_CARD_FILLS='1'
+  VICTORY_ARENA_UPLOAD='1'; VICTORY_LAND_IN_PLACE='2'; VICTORY_POOL_MIRROR='1277'
+  VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1' }
+```
+
+`VICTORY_MEMORY_MODEL=optimistic` (for `victory run`) sets only the first part
+of the model (card pools, card fills, arena upload, land in place), and only
+where they are not set by hand.
+
+## Measured results
+
+One machine, one scene, unattended runs. Do not read these as a promise for
+other PCs.
+
+- **Setup**: RTX 3080 10 GB with resizable BAR; Series S profile, 1280x720; no
+  ray tracing, no DLSS, no frame generation; the diagnostics build; started by
+  the unattended bench script with `victory play` settings; measured 20-50 s
+  after the world appears.
+
+| | Before (`victory play`, before the fork's defaults) | Fork defaults | Fork defaults, process-memory walk off (current) |
+|---|---|---|---|
+| Frame rate | 21.7-22.7 fps | 23.0 fps | **24.1 fps** |
+| 1% low | about 10-12 fps | 12.0 fps | **13.9 fps** |
+| Card busy | about 70% | 92.8% | about 93% |
+| Preparing on the submitting thread (median) | about 36-43 ms | 32.4 ms | **30.6 ms** |
+
+The title's own threads, measured when `VICTORY_NO_GUARDS` and
+`VICTORY_COMING_AT_SUBMIT` were added (pool mirror on, same machine):
+
+- waiting for the guards: **22 ms → 0.1 ms** a frame;
+- waiting at the title's list close: **12.4 ms → 0.2 ms** a frame.
+
+Other single measurements on the same machine are in the sections above
+(descriptor heap 35 ms → 1.3 ms; constant fills 37 ms; landing ~6 ms).
+
+The frame now rests on the layer's submitting thread and on the card, not on
+waits the layer puts on the title.
+
+## Known limits and open work
+
+- **Some faces and textures can still load gray.** Likely VRAM pressure: about
+  9.4 GB of the 10 GB card is in use, and the pool mirror's tiles are not
+  counted against the texture budget.
+- **About 3.4 GB of shadow windows still live in PC memory** and are read by
+  the GPU over PCIe. `VICTORY_INPLACE=3` and `VICTORY_INPLACE_VIEW=1` only
+  place such windows when they are created; nothing moves them later.
+- **The 1,795 MB write-combined reservation** the title fills with
+  `XMemMapPhysicalPages` is remapped about 520 times a second, and still goes
+  through the shadow. Planned: a page-table mirror, with card tiles per
+  physical page and a fault on the first write.
+- **The title is held at each present** until the frame before has been sent
+  by the submitting thread (`VICTORY_SUBMIT_FRAMES`, 1 by default). A value of
+  2 is being tested.
+- **`/HIGHENTROPYVA:NO`** puts the layer's own memory among the title's. The
+  Series S profile was unaffected in six runs; the Series X profile's 6.5 GB
+  heap found its address window fragmented.
+- **Windows and D3D12 cannot share pages between CPU and GPU without copies**
+  the way a driver patch can. [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)
+  does that on Linux with RADV and was the inspiration for placing title
+  memory by residency here; on Windows the closest tools are GPU upload heaps
+  (card memory the CPU maps) and `OpenExistingHeapFromAddress1` (PC memory the
+  GPU maps), which is what this fork uses.
+- Not used yet, because they showed no gain or broke something: the arena
+  mirrored on the card (`VICTORY_ARENA_MIRROR=1`), the card's diff of landings
+  (`VICTORY_LAND_GPU_DIFF`), and the whole 1277 MiB pool in card memory
+  (`VICTORY_CARD_WC_POOL`).
+
+## See also
+
+- [unified-memory-audit.md](unified-memory-audit.md) and
+  [unified-memory-classes.md](unified-memory-classes.md): the shadow's memory
+  classes and copy-back as inherited from upstream.
+- [copy-bridges.md](copy-bridges.md): placed copies and the copy machinery.
+- [memory-separation.md](memory-separation.md) and
+  [windows-memory.md](windows-memory.md): commit, RAM and VRAM limits on
+  Windows.
