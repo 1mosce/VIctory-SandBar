@@ -4634,6 +4634,12 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        let constant = self.s.m.float_k(a).or_else(|| self.s.m.float_k(b));
+        match super::cost::legacy_mul_form(super::cost::on(super::cost::Rewrite::LegacyMulForms), a == b, constant) {
+            super::cost::LegacyForm::Plain => return m,
+            super::cost::LegacyForm::PlusZero => return self.s.m.bin(c, Bin::Add, m, zero),
+            super::cost::LegacyForm::Tested => {}
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

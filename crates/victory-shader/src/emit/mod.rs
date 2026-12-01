@@ -82,11 +82,13 @@
 
 mod bitcode;
 #[cfg(test)]
+mod card_cost_tests;
+#[cfg(test)]
 mod census_tests;
 #[cfg(test)]
 mod folded_join_tests;
 mod container;
-mod cost;
+pub(crate) mod cost;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
