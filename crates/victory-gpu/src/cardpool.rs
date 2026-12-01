@@ -787,7 +787,7 @@ fn across(base: u64, front: u64, back: u64, start: u64, size: u64) -> Option<Acr
     // (A buffer whole in the card part is placed there as it is; one that
     // ends at the card part's end, with nothing behind it, is taken here.)
     let crosses = start < base && start + size > base || start + size > front_end;
-    if start >= front_end || !crosses || start + size > end || lead % TILE != 0 || (start.max(base) - base) % TILE != 0 {
+    if start >= front_end || !crosses || start + size > end || !lead.is_multiple_of(TILE) || !(start.max(base) - base).is_multiple_of(TILE) {
         return None;
     }
     let lead_tiles = (lead / TILE) as u32;
