@@ -21,6 +21,10 @@ CPU and GPU that both reach.
 
 ## What is different here: memory
 
+![Before and after: where the title's memory lives and what is copied](docs/images/memory-model.png)
+
+*Before and after: where the title's memory lives and what is copied each submission.*
+
 The console has one memory that its CPU and GPU share. On a PC the title's
 memory is system RAM and the card's is VRAM across PCIe, so the layer has kept
 copies of title memory for the card, refreshed them before each submission

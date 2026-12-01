@@ -33,6 +33,10 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[
     (
+        "docs/images/memory-model.png",
+        "the memory model's before/after diagram (2400x1300) for README.md and docs/memory.md: our own drawing, no title bytes; only its .png type is off the allowlist (owner's decision, 2026-12-01)",
+    ),
+    (
         "crates/victory-formats/src/bcpack-tables.bin",
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),

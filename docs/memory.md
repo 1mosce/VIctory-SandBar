@@ -5,6 +5,8 @@ an NVIDIA card, why, and what it measured. It is written for players who want
 to know what the defaults do and for contributors who want to compare or port
 the work.
 
+![Before and after: where the title's memory lives and what is copied](images/memory-model.png)
+
 Every switch named here is a `VICTORY_*` environment variable read by the
 layer. The code and its commit messages are the authority; the module docs
 named in each section give the details and the evidence.
