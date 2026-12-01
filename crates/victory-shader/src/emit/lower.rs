@@ -746,7 +746,7 @@ pub(in crate::emit) use analysis::once_per_thread;
 use analysis::{CLAMPED, CLAMPED_MESH, lds_mesh_free};
 pub(super) use analysis::{
     LdsOrder, all_lane_blocks, branches_around, lds_init_hoists, lds_order, loop_branches,
-    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped,
+    needs_every_lane, set_needs, take_needs, wave_local, wide_fallback_skipped, exact64,
 };
 #[cfg(test)]
 pub(super) use analysis::wave64_why_reasons;
@@ -771,6 +771,8 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -872,6 +874,23 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     let was = FOLDED.replace(true);
     let r = f();
     FOLDED.set(was);
+    r
+}
+
+/// Lowers a folded program (`with_folded`) with its LDS accesses in order across the host
+/// wave's lanes (`VICTORY_EXACT64`): a group barrier before each LDS access in a block every
+/// lane runs, an LDS fence before the others. The console's wave64 runs each LDS instruction
+/// on all 64 lanes before the next one, and these programs exchange through LDS with no
+/// `s_barrier` (one wave a group). On the host the 32 threads of the folded group are one
+/// warp, but neither DXIL nor the driver orders one thread's groupshared store before another
+/// thread's load without a barrier: NVIDIA's independent thread scheduling runs the lanes of
+/// a warp at different times past divergent code, and the compiler may keep or move LDS
+/// values across code it believes no other thread writes. A barrier of a one-warp group costs
+/// a few cycles.
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    let was = EXACT_LDS.replace(true);
+    let r = f();
+    EXACT_LDS.set(was);
     r
 }
 
@@ -1578,6 +1597,14 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+        }
+        // `with_exact_lds`: a folded program's LDS accesses in order across its lanes
+        if FOLDED.get() && EXACT_LDS.get() && s.lds_dwords > 0 && !split_lds
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            split_lds = true;
+            let n = all.len();
+            lds_meet = Some((all, vec![(false, false); n]));
         }
         // Room for one dword pair per console wave per meet, behind the program's LDS.
         // A site that does not fit is refused rather than declared past the host's 32 KiB.
@@ -6836,6 +6863,10 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
+                // (`with_exact_lds`: where not every lane runs, a fence; no wait)
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {

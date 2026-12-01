@@ -196,3 +196,33 @@ its memory accesses swapped for values made from the thread's place, through the
 own folding). In game (HE2): the beard whole with everything folded, no trails on the arm.
 Title: 175 programs folded (173 before), the same 25,781 translated.
 
+
+## LDS in order across the lanes (`VICTORY_EXACT64`)
+
+A folded group is one host warp of 32 threads, so the lowering gives its LDS accesses no
+barrier (`split_lds` is for groups of more than 32). The console's wave64 runs each LDS
+instruction on all 64 lanes before the next, and the reflections' programs exchange through
+LDS with no `s_barrier` at all (one wave a group): `CS_TemporalResolve1_Alpha` and
+`CS_TemporalResolve2_Opaque` load a tile with a halo into LDS in a lane loop and read their
+neighbours' texels right after it; `CS_RayPrePass_Opaque_SSR` zeroes a counter from lane 0, adds
+to it from every lane and reads it back. Neither DXIL nor the driver orders one thread's
+groupshared store before another thread's load without a barrier: NVIDIA's independent thread
+scheduling may run the lanes of a warp apart past divergent code, and the compiler may keep or
+move LDS values across code it takes for single-threaded. A neighbour read before its neighbour
+wrote gives last frame's or another tile's texel. The fold itself is exact for all three (the
+model below: same memory and LDS, word for word, on 64 random worlds each, with the lanes run in
+the console's order), so this ordering is what is left between the folded code and the console
+for the white specks and the grey wash of these programs folded (05d1c564), which put them on
+the wave-wide skip list. Not yet seen in game with the barriers.
+
+`VICTORY_EXACT64=<hash prefix>,...` (or `1`: every program of the wave-wide skip list), off by
+default and part of the shader cache's key: a listed program no exact barrier-free form takes is
+folded with a group barrier before each LDS access in a block every lane runs and an LDS fence
+before the others (`lower::with_exact_lds`), and is never given an approximate form. A barrier
+of a one-warp group costs a few cycles; the fold itself doubles the work of a lane.
+
+Offline check: `oracle64.rs` runs a console program as one wave of 64 lanes and its folded form
+as one wave of 32 on the CPU (the ISA's EXEC, VCC, SCC, lane masks, DPP, `v_permlanex16`,
+`v_readlane`, `v_mbcnt`, LDS, memory), on random memory and group ids, and compares memory and
+LDS word for word (`refused_programs_fold_exactly`; the containers from
+`VICTORY_EXACT64_SHADERS`, else the bench folder).

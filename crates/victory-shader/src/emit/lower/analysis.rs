@@ -355,6 +355,46 @@ pub(in crate::emit) fn wide_fallback_skipped() -> bool {
     })
 }
 
+/// Whether the program being translated ([`with_program`]) is folded exactly in place of being
+/// left out: `VICTORY_EXACT64=<hash prefix>,...` names programs of the wave-wide skip list
+/// ([`wide_fallback_skipped`]), `1` all of them; unset, empty or `0`, none (the default).
+/// Such a program, when no exact barrier-free form takes it, is folded ([`crate::fold`]: one
+/// host wave of 32 threads is the console's wave of 64) with its LDS accesses ordered across
+/// the lanes (`lower::with_exact_lds`), and with no approximate form after.
+pub(in crate::emit) fn exact64() -> bool {
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| exact64_list(std::env::var("VICTORY_EXACT64").ok().as_deref()));
+    let Some(list) = list else { return false };
+    PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && (list.is_empty() || list.iter().any(|h| p.starts_with(h.as_str())))
+    })
+}
+
+/// `VICTORY_EXACT64`'s value: `None` off; `Some(empty)` every program; else the hash prefixes.
+pub(in crate::emit) fn exact64_list(v: Option<&str>) -> Option<Vec<String>> {
+    let v = v?.trim();
+    match v {
+        "" | "0" => None,
+        "1" => Some(Vec::new()),
+        _ => Some(
+            v.split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn exact64_values() {
+    assert_eq!(exact64_list(None), None);
+    assert_eq!(exact64_list(Some("")), None);
+    assert_eq!(exact64_list(Some("0")), None);
+    assert_eq!(exact64_list(Some("1")), Some(vec![]));
+    assert_eq!(exact64_list(Some("71883E40, 7168dd78+")), Some(vec!["71883e40".to_owned(), "7168dd78".to_owned()]));
+}
+
 /// The programs given the LDS last resort (`lds::with_last_resort`) when the analysis refuses
 /// them on a 32-lane host. By default only the ray-tracing structure builder's one refused
 /// program: its 53 stages run all or none, so without it ray tracing stays off. Brought back

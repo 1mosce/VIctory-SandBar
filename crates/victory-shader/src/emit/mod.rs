@@ -1066,6 +1066,19 @@ fn emit_strict(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && skipped && lower::exact64() {
+                // `VICTORY_EXACT64`: folded with its LDS in order, or left out as before
+                let r = lower::with_exact_lds(|| folded(c, native, why));
+                if why {
+                    match &r {
+                        Ok(_) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32)"),
+                        Err(e) => eprintln!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                    }
+                }
+                if let Ok(shader) = r {
+                    return Ok(shader);
+                }
+            }
             if !exact && skipped {
                 break;
             }
@@ -2241,6 +2254,34 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// `VICTORY_EXACT64`'s form of the three programs refused today (`lower::with_exact_lds`):
+    /// folded, with barriers around their LDS that the plain fold has not. From
+    /// `VICTORY_EXACT64_SHADERS` or the bench folder's `<hash>.compute.cdxil`; skipped without.
+    #[test]
+    fn refused_programs_fold_with_ordered_lds() {
+        let dir = std::env::var_os("VICTORY_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\VIctory\target\bench\shaders"));
+        for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
+            let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
+                eprintln!("no {hash}; skipped");
+                continue;
+            };
+            let c = crate::dxbc::Container::parse(&bytes).expect("container");
+            let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).expect("part");
+            let native = crate::native_programs(part.data)
+                .expect("programs")
+                .into_iter()
+                .find(|p| p.stage == crate::native::HwStage::Cs)
+                .expect("compute");
+            let plain = super::with_program(hash, || super::folded(&c, &native, false)).expect("folded");
+            let exact = super::with_program(hash, || super::lower::with_exact_lds(|| super::folded(&c, &native, false)))
+                .unwrap_or_else(|e| panic!("{hash} folded exactly: {e}"));
+            eprintln!("{hash}: {} bytes of DXIL plain, {} exact", plain.dxil.len(), exact.dxil.len());
+            assert_ne!(plain.dxil, exact.dxil, "{hash}: no barrier added");
+        }
+    }
 
     #[test]
     fn the_waters_tiled_light_is_folded_first() {
