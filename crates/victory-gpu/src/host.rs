@@ -4880,6 +4880,15 @@ impl Deferred {
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
+        // The list's submissions finished: its frame generation snapshots
+        // go back to their pool (`crate::streamline::fg_snapshot` reuses
+        // only those nothing else holds). Kept here for good, all eight
+        // were in use after the first upscalings and every later one was
+        // refused ("all input snapshots are in flight"): with aliased
+        // depth or motion vectors (`VICTORY_ALIAS_TARGETS=2`, the play
+        // default since v2026.12.01.01) no upscaling was noted, and DLSS
+        // Frame Generation never came on.
+        self.fg_snapshots.clear();
         self.detiles.clear();
         self.placed_written.trim();
         self.placed_cbv = None;
