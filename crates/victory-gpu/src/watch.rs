@@ -3759,6 +3759,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// ([`WHOLE`] but for blocks a write fault opened by the page,
 /// [`pages_on`]). `None` if the memory is not a view.
 fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
+    // `VICTORY_NO_GUARDS=1`: no view memory but the heaps of descriptors is
+    // made read-only, so no thread waits for the guards' lock, takes a write
+    // fault or changes a protection there: what is written is known only as
+    // its writers tell it (the arena's writers, our own landings). The heaps
+    // keep theirs: their records are found by them (without, the frame
+    // broke and the heaps' sweep took 1.4 s a frame).
+    if no_guards() && !in_heaps(start, end) {
+        return Some(Vec::new());
+    }
     // (Blocks written through our view by the heap hooks are told first.)
     crate::heap_hooks::tell_watch();
     // A range whose first block the guards hold already (read-only by our
@@ -4004,6 +4013,24 @@ fn protect(g: &mut Guards, from: usize, to: usize, soft: &[(usize, usize)]) {
     crate::arena::mirror::guarded_blocks(from * BLOCK, to * BLOCK);
     protect_here(g, from, to, soft);
     cover(g, from, to);
+}
+
+/// `VICTORY_NO_GUARDS=1` (off by default): view memory is never guarded
+/// ([`guard_parts`]); its writes are known only from those who tell them.
+pub(crate) fn no_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NO_GUARDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `[start, end)` touches a heap of descriptors: a placed
+/// shader-visible one, or the hooked one.
+fn in_heaps(start: usize, end: usize) -> bool {
+    #[cfg(windows)]
+    if crate::descriptor::in_shader_heap(start, end - start) {
+        return true;
+    }
+    let (base, len) = crate::heap_hooks::hooked_heap();
+    len != 0 && start < base + len && base < end
 }
 
 /// Views of one page past which its views are not guarded together.
