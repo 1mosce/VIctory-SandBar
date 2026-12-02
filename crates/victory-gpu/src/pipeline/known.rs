@@ -412,6 +412,30 @@ fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u
     Ok(at)
 }
 
+/// The stage number of compute programs in the files ([`STAGES`]).
+const COMPUTE: u8 = 5;
+
+/// The numbers of the pipelines known in `dir` that are one compute program.
+pub fn computes(dir: &Path) -> HashSet<usize> {
+    let mut all = HashSet::new();
+    if walk_pipelines(dir, |n, e| {
+        if is_compute(e) {
+            all.insert(n);
+        }
+    })
+    .is_err()
+    {
+        all.clear()
+    }
+    all
+}
+
+/// Whether a pipeline entry (its key, then the count of its programs and each one's stage
+/// and hash) is one compute program.
+fn is_compute(entry: &[u8]) -> bool {
+    entry.get(16..18) == Some(&[1, COMPUTE][..])
+}
+
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
@@ -763,6 +787,18 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compute pipeline is one program of the compute stage; graphics pipelines, or an
+    /// entry cut short, are not.
+    #[test]
+    fn compute_pipelines_are_one_compute_program() {
+        assert_eq!(STAGES[usize::from(COMPUTE)], "compute");
+        let entry = |programs: &[u8]| [&[0u8; 16][..], programs, &[0u8; 32]].concat();
+        assert!(is_compute(&entry(&[1, COMPUTE])));
+        assert!(!is_compute(&entry(&[2, 7])));
+        assert!(!is_compute(&entry(&[1, 0])));
+        assert!(!is_compute(&[0u8; 17]));
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

@@ -107,6 +107,16 @@ const USED_LIST_MIN: usize = 1000;
 /// Most passes of one warm over the pipelines a pass left unanswered.
 const ROUNDS: usize = 5;
 
+/// `VICTORY_PRELOAD_COMPUTE=1` (off by default): `preload` and `warm` also make every known
+/// compute pipeline, not only those earlier runs met, and `preload` stores them in the host
+/// pipeline library, which a run of any copy of this program loads. A dispatch waits for its
+/// compute pipeline (`pipeline::make`, `compute_waits`): one met for the first time stops the
+/// game while the driver compiles it, 12.5 s for one 30 KB program in a run of 2026-12-02
+/// (RTX 4070 Laptop). 2,734 of the 88,732 known pipelines are compute ones.
+fn compute_too() -> bool {
+    std::env::var_os("VICTORY_PRELOAD_COMPUTE").is_some_and(|v| v == "1")
+}
+
 fn used_list_min() -> usize {
     std::env::var("VICTORY_PRELOAD_USED_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(USED_LIST_MIN)
 }
@@ -178,11 +188,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad = bad_keys(&listed_bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    let computes = if compute_too() { known::computes(&dir) } else { HashSet::new() };
     // Those earlier runs drew with first, the others in no order (by key).
     let mut candidates: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (!used || early.contains(key))
+            !bad.contains(key) && (!used || early.contains(key) || computes.contains(&n))
         })
         .collect();
     candidates.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -458,10 +469,11 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let computes = if compute_too() { known::computes(&dir) } else { HashSet::new() };
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
+            !bad.contains(key) && (early.contains(key) || slow.contains(key) || computes.contains(&n))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
