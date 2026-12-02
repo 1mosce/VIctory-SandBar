@@ -927,8 +927,11 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    {
+    let _s = crate::timeline::span("sweep: residency");
     crate::residency::refresh();
     // (Every sweep: the send memory in use lately, which its trim keeps.)
+    }
     send::tick();
     let pressured = crate::residency::pressured();
     if pressured {
@@ -944,14 +947,29 @@ fn sweep() {
         send::trim();
         crate::texture::trim_spare_linear();
     }
+    {
+    let _s = crate::timeline::span("sweep: snapshot pool");
     crate::shadow::trim_snapshot_pool(pressured);
+    }
     uav_pool::sweep_uav_spare();
+    {
+    let _s = crate::timeline::span("sweep: video memory, pool room, memory line");
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
+    }
+    {
+    let _s = crate::timeline::span("sweep: pipeline library");
     crate::pipeline::trim_library();
+    }
+    {
+    let _s = crate::timeline::span("sweep: idle copies let go");
     crate::shadow::let_go_idle();
+    }
+    {
+    let _s = crate::timeline::span("sweep: idle textures let go");
     crate::texture::let_go_idle();
+    }
     if !reclaimed_request {
         textures_let_go();
     }

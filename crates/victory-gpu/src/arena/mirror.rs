@@ -1263,7 +1263,10 @@ fn mark(made: &Made, at: usize, len: usize) {
     if runs.is_empty() {
         return;
     }
-    let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut dirty = {
+        let _locking = crate::timeline::span("mirror: the to-send lock");
+        DIRTY.lock().unwrap_or_else(|e| e.into_inner())
+    };
     for (a, b) in runs {
         let (a, b) = ((made.at + a * TILE).max(from), (made.at + b * TILE).min(to));
         insert(&mut dirty, a, b);
@@ -1370,7 +1373,11 @@ fn sweep_pool() {
     // since they were last sent. (Its sent mark is the one of the page's
     // first 4 KiB in the pool.)
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    if let Some((now, written)) = crate::watch::ahead_written(made.at, made.at + made.len) {
+    let found = {
+        let _asking = crate::timeline::span("sweep: the write watch's journal");
+        crate::watch::ahead_written(made.at, made.at + made.len)
+    };
+    if let Some((now, written)) = found {
         made.asked.store(now, SeqCst);
         for (block, w) in written {
             let Some((from, to, page)) = pool_part_of_block(block, made.at, made.len) else {
@@ -1386,6 +1393,7 @@ fn sweep_pool() {
         }
     }
     if !blocks.is_empty() {
+        let _marking = crate::timeline::span("sweep: marking what to send");
         let gpu = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
         let clobbered: usize = blocks.iter().filter(|&&(a, b)| meets(&gpu, a, b)).map(|(a, b)| b - a).sum();
         drop(gpu);
