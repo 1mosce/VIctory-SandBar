@@ -143,6 +143,17 @@ fn stats_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ARENA_COVER_STATS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_ARENA_MIRROR_MAX_MB=<MiB>` (unset: no limit): an arena range
+/// bigger is left to the shadow. With the whole arena mirrored (2026-12-01,
+/// RTX 3080, Series S) a few huge buffers and views took 3.4 GB of tiles and
+/// the card paged (8 fps); 80 MB of small ones took 5.8 ms of refreshes a
+/// frame off the recording threads.
+fn too_big(len: usize) -> bool {
+    static MAX: OnceLock<Option<usize>> = OnceLock::new();
+    MAX.get_or_init(|| std::env::var("VICTORY_ARENA_MIRROR_MAX_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|mb| mb << 20))
+        .is_some_and(|max| len > max)
+}
+
 /// The most tiles given memory (`VICTORY_ARENA_MIRROR_MB`, MiB; 6144).
 fn most_tiles() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
@@ -232,10 +243,12 @@ pub(crate) enum Refused {
     Written,
     /// No upload memory at a submission: its bytes are sent at the next.
     NoUpload,
+    /// In the arena, bigger than `VICTORY_ARENA_MIRROR_MAX_MB` ([`too_big`]).
+    TooBig,
 }
 
-const REFUSED: usize = Refused::NoUpload as usize + 1;
-const REFUSED_NAMES: [&str; REFUSED] = ["across the arena's edge", "no mirror", "mirror full", "no heap", "across a 1 GiB window", "texture not detiled on the card", "pool memory shaders write (or the census)", "no upload memory (sent later)"];
+const REFUSED: usize = Refused::TooBig as usize + 1;
+const REFUSED_NAMES: [&str; REFUSED] = ["across the arena's edge", "no mirror", "mirror full", "no heap", "across a 1 GiB window", "texture not detiled on the card", "pool memory shaders write (or the census)", "no upload memory (sent later)", "in the arena, bigger than VICTORY_ARENA_MIRROR_MAX_MB"];
 
 /// Since the last frame line.
 static REFUSALS: [AtomicU64; REFUSED] = [const { AtomicU64::new(0) }; REFUSED];
@@ -879,6 +892,10 @@ fn take(start: u64, len: u64) -> Option<(&'static Window, u64, ID3D12Heap)> {
         refused(Refused::Edge);
         return None;
     }
+    if arena.is_some() && too_big(len) {
+        refused(Refused::TooBig);
+        return None;
+    }
     if (start - lo) / WINDOW != (start + len - 1 - lo) / WINDOW {
         refused(Refused::AcrossWindows);
         return None;
@@ -940,7 +957,7 @@ pub(crate) fn detiled() {
     COUNTS[DETILED].fetch_add(1, Relaxed);
 }
 
-/// `VICTORY_POOL_TILE_KINDS=1` (off by default): [`kinds_line`], what the
+/// `VICTORY_TILE_KINDS=1` (off by default): [`kinds_line`], what the
 /// pool's mirror tiles were taken for. It tells how much of the card's
 /// memory the mirror spends on raw texture bytes (a texture there is held
 /// twice on the card: its tiles and the detiled texture) and how much of that
@@ -948,13 +965,143 @@ pub(crate) fn detiled() {
 /// detiled from title memory instead, with no tiles.
 fn kinds_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TILE_KINDS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_KINDS").is_some_and(|v| v == "1"))
 }
 
 /// The pool's tiles ever taken for textures and for buffers or views (tile
 /// numbers from the pool's start, as ranges), with [`kinds_on`].
 static TEXTURE_TILES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static BUFFER_TILES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The arena's tiles under buffers or views and under textures, as made
+/// (mirrored or not), tile numbers from the arena's start, with [`kinds_on`].
+static ARENA_TEXTURES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+static ARENA_BUFFERS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// A buffer or view (`texture` false) or a texture over title memory
+/// `[start, start + len)` was made: noted by tile if it lies in the arena.
+pub(crate) fn made_over(texture: bool, start: u64, len: u64) {
+    if !kinds_on() || len == 0 {
+        return;
+    }
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    let (start, end) = (start as usize, (start + len) as usize);
+    if start < lo || end > hi {
+        return;
+    }
+    let set = if texture { &ARENA_TEXTURES } else { &ARENA_BUFFERS };
+    insert(&mut set.lock().unwrap_or_else(|e| e.into_inner()), (start - lo) / TILE, (end - lo).div_ceil(TILE));
+    if kinds_file().is_some() {
+        MADE_OVER.lock().unwrap_or_else(|e| e.into_inner()).insert((start - lo, end - start, texture));
+    }
+}
+
+/// `VICTORY_TILE_KINDS_FILE=<path>` (with [`kinds_on`]): every buffer, view
+/// and texture made over the arena, as `T`/`B`, offset from the arena's
+/// start and length (hex), one a line, written again every tenth line.
+fn kinds_file() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("VICTORY_TILE_KINDS_FILE").map(Into::into)).as_deref()
+}
+
+/// Root views bound over the arena, with [`kinds_file`]: (shader hash, root
+/// slot, a shader resource view (else a constant buffer)) -> binds and the
+/// distinct offsets from the arena's start they named.
+#[allow(clippy::type_complexity)]
+static ROOT_ASKS: Mutex<BTreeMap<(String, u8, &'static str), (u64, std::collections::BTreeSet<usize>)>> = Mutex::new(BTreeMap::new());
+
+/// A draw or dispatch bound a root view at title `address` for shader `hash`,
+/// root slot `slot`, of `kind` (cbv, srv or uav).
+pub(crate) fn root_asked(address: u64, hash: &str, slot: u8, kind: &'static str) {
+    if !kinds_on() || kinds_file().is_none() {
+        return;
+    }
+    let Some((lo, hi)) = super::range() else {
+        return;
+    };
+    let address = address as usize;
+    if !(lo..hi).contains(&address) {
+        return;
+    }
+    let mut asks = ROOT_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = asks.entry((hash.to_owned(), slot, kind)).or_default();
+    e.0 += 1;
+    if e.1.len() < 4096 {
+        e.1.insert(address - lo);
+    }
+}
+
+/// What [`kinds_file`] writes: (offset, length, texture), each once.
+static MADE_OVER: Mutex<std::collections::BTreeSet<(usize, usize, bool)>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Writes [`kinds_file`] every tenth call.
+fn kinds_write() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let Some(path) = kinds_file() else {
+        return;
+    };
+    if !CALLS.fetch_add(1, Relaxed).is_multiple_of(10) {
+        return;
+    }
+    let made = MADE_OVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut text = String::with_capacity(made.len() * 24);
+    for (at, len, texture) in made {
+        use std::fmt::Write;
+        let _ = writeln!(text, "{} {at:x} {len:x}", if texture { 'T' } else { 'B' });
+    }
+    for ((hash, slot, kind), (binds, offsets)) in ROOT_ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        use std::fmt::Write;
+        let _ = write!(text, "R {hash} {slot} {kind} {binds}");
+        for o in offsets {
+            let _ = write!(text, " {o:x}");
+        }
+        let _ = writeln!(text);
+    }
+    if let Err(e) = std::fs::write(path, text) {
+        tracing::warn!(error = %e, "the tile kinds' file could not be written");
+    }
+}
+
+/// Tiles in [`ARENA_CHUNK`]-sized parts of the arena.
+const ARENA_CHUNK_TILES: usize = (64 << 20) / TILE;
+
+/// The arena's map: per 64 MiB part one letter (`.` nothing made, `B`
+/// buffers or views only, `T` textures only, `M` both in the part but on
+/// tiles apart, `X` both on some tile), and the tiles of each kind.
+fn arena_map(textures: &BTreeMap<usize, usize>, buffers: &BTreeMap<usize, usize>, tiles: usize) -> (String, [usize; 3]) {
+    let mut map = String::new();
+    let mut counts = [0; 3];
+    for part in 0..tiles.div_ceil(ARENA_CHUNK_TILES) {
+        let (mut t, mut b, mut x) = (false, false, false);
+        for tile in part * ARENA_CHUNK_TILES..((part + 1) * ARENA_CHUNK_TILES).min(tiles) {
+            match (meets(textures, tile, tile + 1), meets(buffers, tile, tile + 1)) {
+                (true, true) => {
+                    x = true;
+                    counts[2] += 1;
+                }
+                (true, false) => {
+                    t = true;
+                    counts[0] += 1;
+                }
+                (false, true) => {
+                    b = true;
+                    counts[1] += 1;
+                }
+                (false, false) => {}
+            }
+        }
+        map.push(match (x, t, b) {
+            (true, ..) => 'X',
+            (false, true, true) => 'M',
+            (false, true, false) => 'T',
+            (false, false, true) => 'B',
+            _ => '.',
+        });
+    }
+    (map, counts)
+}
 
 /// `[start, start + len)` was taken over the pool's mirror for `kind`.
 fn note_kind(kind: &Mutex<BTreeMap<usize, usize>>, start: u64, len: u64) {
@@ -1012,6 +1159,19 @@ fn kinds_line() {
     if !kinds_on() {
         return;
     }
+    kinds_write();
+    if let Some((lo, hi)) = super::range() {
+        let textures = ARENA_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let buffers = ARENA_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (map, [t, b, x]) = arena_map(&textures, &buffers, (hi - lo).div_ceil(TILE));
+        let mb = |tiles: usize| (tiles * TILE) as f64 / f64::from(1 << 20);
+        tracing::info!(
+            "arena tiles by kind (VICTORY_TILE_KINDS): textures only {:.0} MB, buffers or views only {:.0} MB, both on one tile {:.0} MB; per 64 MiB (. none, B buffers, T textures, M both apart, X both on a tile): {map}",
+            mb(t),
+            mb(b),
+            mb(x),
+        );
+    }
     let Some(made) = POOL.get().and_then(Option::as_ref) else {
         return;
     };
@@ -1022,7 +1182,7 @@ fn kinds_line() {
     let k = kinds_of(&runs, &textures, &buffers, |tile| meets(&gpu, made.at + tile * TILE, made.at + (tile + 1) * TILE));
     let mb = |tiles: usize| (tiles * TILE) as f64 / f64::from(1 << 20);
     tracing::info!(
-        "pool mirror tiles by kind (VICTORY_POOL_TILE_KINDS): {:.0} MB committed: textures alone {:.0} MB ({:.0} MB of it shaders write, {:.0} MB only streamed or the CPU's), buffers or views alone {:.0} MB, both {:.0} MB, neither {:.0} MB",
+        "pool mirror tiles by kind (VICTORY_TILE_KINDS): {:.0} MB committed: textures alone {:.0} MB ({:.0} MB of it shaders write, {:.0} MB only streamed or the CPU's), buffers or views alone {:.0} MB, both {:.0} MB, neither {:.0} MB",
         mb(k.committed),
         mb(k.textures),
         mb(k.textures_written),
@@ -1912,6 +2072,19 @@ mod tests {
 
     /// Committed tiles are told apart by what they were taken for, and
     /// texture tiles by whether shaders write them.
+    /// The arena's map: a letter per 64 MiB part by what lies over its tiles.
+    #[test]
+    fn the_arenas_map_tells_its_parts_apart() {
+        let set = |r: &[(usize, usize)]| r.iter().copied().collect::<BTreeMap<_, _>>();
+        let n = ARENA_CHUNK_TILES;
+        // Part 0 buffers, part 1 textures, part 2 both apart, part 3 both on a tile, part 4 nothing.
+        let textures = set(&[(n, n + 2), (2 * n, 2 * n + 1), (3 * n, 3 * n + 1)]);
+        let buffers = set(&[(0, 3), (2 * n + 5, 2 * n + 6), (3 * n, 3 * n + 1)]);
+        let (map, counts) = arena_map(&textures, &buffers, 5 * n);
+        assert_eq!(map, "BTMX.");
+        assert_eq!(counts, [3, 4, 1]);
+    }
+
     #[test]
     fn the_pools_tiles_are_counted_by_kind() {
         let set = |r: &[(usize, usize)]| r.iter().copied().collect::<BTreeMap<_, _>>();

@@ -26,6 +26,7 @@ mod ambient;
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+mod spin;
 #[cfg(windows)]
 mod cardmeter;
 #[cfg(windows)]
@@ -257,6 +258,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
+pub use spin::spin_stick;
 pub use host::on_failure;
 pub use host::log_defrag_counters;
 

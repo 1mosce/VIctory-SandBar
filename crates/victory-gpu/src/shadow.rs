@@ -9122,6 +9122,40 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// `VICTORY_STREAM_BOUND=1` (off by default): a root view a mesh program reads
+/// its vertex stream through ([`find_stream`]) is taken as reaching up to the
+/// next texture in use, not its 4 MiB cell and [`reach`]. The title streams a
+/// model's vertices in with its textures, one beside the other (2026-12-02,
+/// RTX 3080, Series S: 8,107 stream addresses, half of them 85 KB or less
+/// below the next texture; all of them up to it 692 MB, against 2.8 GB of
+/// 6 MB windows). Pays only with a grid finer than the cell
+/// (`VICTORY_WINDOW_KB`): on the 4 MiB grid a sized ask in a cell names its
+/// long window all the same.
+fn stream_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_BOUND").is_some_and(|v| v == "1"))
+}
+
+/// [`find`] for a root shader resource view at `address`, which gives no
+/// length: with [`stream_bound`], up to the next texture in use when one
+/// starts within the cell and [`reach`] (64 KiB at least); else as an ask
+/// without a length.
+pub(crate) fn find_stream(address: u64) -> Option<Arc<Shadow>> {
+    match stream_len(address, reach(), |a, limit| crate::texture::next_texture_after(a as usize, limit as usize).map(|n| n as u64)) {
+        Some(len) if stream_bound() => find(address, len),
+        _ => find(address, 1),
+    }
+}
+
+/// The length [`find_stream`] takes at `address`: to the next texture
+/// `next(address, limit)` finds below the end of the cell and `reach`, 64 KiB
+/// at least (not past that end); `None` with none there.
+fn stream_len(address: u64, reach: u64, next: impl Fn(u64, u64) -> Option<u64>) -> Option<u64> {
+    let limit = (address & !(WINDOW - 1)).checked_add(WINDOW + reach)?;
+    let next = next(address, limit)?;
+    Some((next - address).max(64 << 10).min(limit - address))
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -9384,6 +9418,8 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         // writers' notices keep up to date; nothing here refreshes it.
         // (Not remembered with the placed copies the title's mappings let
         // go of: the mirror is ours, and a mapping is only a write to it.)
+        #[cfg(windows)]
+        crate::arena::mirror::made_over(false, key.0, len);
         #[cfg(windows)]
         if let Some(placed) = crate::arena::mirror::placed(key.0, len) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
@@ -10031,6 +10067,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In the arena mirrored on the card (`crate::arena::mirror`): over the
     // mirror, as a buffer there is ([`lookup_buffer`]).
+    #[cfg(windows)]
+    crate::arena::mirror::made_over(false, start, len);
     #[cfg(windows)]
     if let Some(placed) = crate::arena::mirror::placed(start, len) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
@@ -12022,5 +12060,29 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    /// A stream reaches to the next texture, 64 KiB at least and never past
+    /// its cell and reach; with no texture there, it is an ask without a length.
+    #[test]
+    fn a_stream_reaches_to_the_next_texture() {
+        let reach = 2 << 20;
+        let at = 5 * WINDOW + 0x3000;
+        let limit = 6 * WINDOW + reach;
+        let next = |n: Option<u64>| move |a: u64, l: u64| {
+            assert_eq!((a, l), (at, limit));
+            n
+        };
+        assert_eq!(stream_len(at, reach, next(Some(at + 0x2_0000))), Some(0x2_0000));
+        assert_eq!(stream_len(at, reach, next(Some(at + 0x100))), Some(64 << 10), "64 KiB at least");
+        assert_eq!(stream_len(at, reach, next(None)), None);
+        // (64 KiB at least, but not past the end.)
+        let near = 6 * WINDOW - 0x1000;
+        assert_eq!(stream_len(near, 0, |_, l| Some(l - 0x800)), Some(0x1000));
     }
 }

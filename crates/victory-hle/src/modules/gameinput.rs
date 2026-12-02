@@ -577,6 +577,12 @@ fn effective_base_triggers(
     )
 }
 
+/// The pad `VICTORY_SPIN` holds: the right stick to one side once the world
+/// has started (`victory_gpu::spin_stick`), merged with the others.
+fn spun() -> PadState {
+    PadState { right_x: victory_gpu::spin_stick(), ..PadState::default() }
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -982,7 +988,7 @@ impl State {
             let pad = pads
                 .into_iter()
                 .flatten()
-                .fold(merged(merged(base_fallback, look), overlay.pad), merged);
+                .fold(merged(merged(merged(base_fallback, look), overlay.pad), spun()), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, (!routing.pads_only).then_some(Value::Keys(keys)), now, &mut events);
@@ -1025,7 +1031,7 @@ impl State {
         }
         let fallback = (!any_pad).then(|| {
             Value::Pad(apply_trigger_overrides(
-                merged(merged(base_fallback, look), overlay.pad),
+                merged(merged(merged(base_fallback, look), overlay.pad), spun()),
                 overlay.lt_override,
                 overlay.rt_override,
             ))
