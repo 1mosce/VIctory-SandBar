@@ -10772,10 +10772,7 @@ impl Host {
         // The pool's mirror (`VICTORY_POOL_MIRROR`): what shaders may write in
         // it is read out of it before the lists and after them, to be landed
         // (`crate::arena::mirror`'s `land_backs`).
-        let (mut pool_before, pool_after) = match arena_uploads::pool_back(self, runs, this_submission) {
-            Some((before, after)) => (Some(before), Some(after)),
-            None => (None, None),
-        };
+        let (mut pool_before, pool_after) = arena_uploads::pool_back(self, runs, this_submission);
         crate::arena::mirror::timed(1, timed);
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();

@@ -72,6 +72,10 @@
 //! `VICTORY_WC_NO_BACK` leaves it for write-combined copies (the pool is
 //! write-combined): counted, with the bytes the title's CPU wrote beside
 //! them that a send then carried over them ([`line`]).
+//!
+//! With the copy-back off (`VICTORY_POOL_BACK=0`), `VICTORY_POOL_COHERENT=1`
+//! keeps the ranges the title's CPU writes beside shader writes coherent
+//! both ways, as the copy-back would, and nothing else ([`coherent_on`]).
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
@@ -1399,8 +1403,13 @@ fn sweep_pool() {
         drop(gpu);
         COUNTS[CLOBBERED].fetch_add(clobbered as u64, Relaxed);
         COUNTS[SWEPT].fetch_add(blocks.iter().map(|(a, b)| (b - a) as u64).sum(), Relaxed);
-        for (from, to) in blocks {
-            mark_cpu(made, from, to - from);
+        if coherent_on() {
+            // Joins, then the sends, under one hold of the set's lock.
+            coherent_sweep(made, &blocks);
+        } else {
+            for (from, to) in blocks {
+                mark_cpu(made, from, to - from);
+            }
         }
     }
     COUNTS[SWEEP_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1569,15 +1578,31 @@ pub(crate) fn back_plan(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize, ID3D1
     let pieces = back_pieces(made.at, made.len, ranges);
     let mut out = Vec::with_capacity(pieces.len());
     for (a, end) in pieces {
-        // (Only what lies in tiles with memory: the rest of a range no
-        // copy over the mirror holds.)
-        if let Some((window, offset)) = made.window_of(a)
-            && made.is_committed((a - made.at) / TILE)
-        {
-            out.push((a, end - a, window.buffer.clone(), offset, window.gpu + offset));
+        // Only what lies in tiles with memory: the rest of a range no copy
+        // over the mirror holds. Cut by the tiles (before, a piece went or
+        // stayed whole by its first tile's: a piece starting in a tile with
+        // none was never landed, one ending in such tiles read them).
+        for (a, end) in committed_cut(made.at, a, end, &made.committed) {
+            if let Some((window, offset)) = made.window_of(a) {
+                out.push((a, end - a, window.buffer.clone(), offset, window.gpu + offset));
+            }
         }
     }
     out
+}
+
+/// The parts of `[a, end)` (title addresses, inside one window of the pool
+/// at `pool`) that lie in tiles with memory (`bits`, a bit a tile from the
+/// pool's start), in order.
+fn committed_cut(pool: usize, a: usize, end: usize, bits: &[AtomicU64]) -> Vec<(usize, usize)> {
+    if a >= end {
+        return Vec::new();
+    }
+    runs(bits, (a - pool) / TILE, (end - pool).div_ceil(TILE))
+        .into_iter()
+        .map(|(from, to)| ((pool + from * TILE).max(a), (pool + to * TILE).min(end)))
+        .filter(|(from, to)| from < to)
+        .collect()
 }
 
 /// [`back_plan`]'s ranges over the `len` bytes of the pool at `pool`:
@@ -1629,7 +1654,17 @@ pub(crate) fn land_backs(upto: u64) {
     if !pool_on() {
         return;
     }
+    // (The coherent set's pull first: what this flight's shaders changed
+    // lands after it, over it, as the copy-back's landing always does.)
+    let coherent = coherent_on().then(std::time::Instant::now);
+    land_pull(upto);
     land_backs_now(upto);
+    if let Some(started) = coherent {
+        // (All of the copy-back is the set's with it on: on the way to the
+        // title's fence.)
+        COH[COH_LAND_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        coherent_landed(upto);
+    }
     if verify_on() {
         verify_land(upto);
     }
@@ -1708,6 +1743,16 @@ fn land_backs_now(upto: u64) {
     // memory or the mirror over it are detiled again. Not the mirror's own
     // send: it holds these bytes already, and later flights may have written
     // over them there.
+    tell_landed(pages);
+    rebuild_in_air(&BACKS.lock().unwrap_or_else(|e| e.into_inner()));
+    COUNTS[BACK_PUT].fetch_add(put, Relaxed);
+    COUNTS[BACK_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    drop(taken);
+}
+
+/// The 4 KiB `pages` (by number) of title memory a landing wrote, told as
+/// the copies' landing tells it ([`land_backs_now`], [`land_pull`]).
+fn tell_landed(pages: std::collections::BTreeSet<usize>) {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for page in pages {
         match spans.last_mut() {
@@ -1721,10 +1766,628 @@ fn land_backs_now(upto: u64) {
             crate::cardpool::card_written(at as u64, len as u64);
         }
     }
-    rebuild_in_air(&BACKS.lock().unwrap_or_else(|e| e.into_inner()));
-    COUNTS[BACK_PUT].fetch_add(put, Relaxed);
-    COUNTS[BACK_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    drop(taken);
+}
+
+/// `VICTORY_POOL_COHERENT=1` (off by default; only with the copy-back off,
+/// `VICTORY_POOL_BACK=0`, which it is in `victory play`): the coherent set,
+/// the pool's ranges where title memory and the mirror are kept the same
+/// both ways, as with the copy-back on, while the rest of the pool stays
+/// the card's.
+///
+/// Why (2026-12-02, issue #11, #8, #9; RTX 3080 and Series S here too):
+/// with the copy-back off faces stay frozen in their rest pose, with it on
+/// they move, at ~25% of the frame rate (32.3 against 24.5 fps on the
+/// reporter's laptop) and ~435 MB of the card's memory for its scratch.
+/// Shaders are declared to write ~2.7 GB a frame over the pool in coarse
+/// ranges, so [`GPU_WRITTEN`] soon covers much of it, and without the
+/// copy-back the title's CPU writes there are never sent ([`mark_cpu`]): the
+/// face network's per-frame inputs among them, as it seems. And what
+/// shaders write is never landed, should the title's CPU read it.
+///
+/// How:
+/// - A range joins when the per-submission sweep ([`sweep_pool`]) finds the
+///   title's CPU wrote a block of the write watch's (64 KiB) that meets
+///   [`GPU_WRITTEN`] ([`coherent_sweep`]). From then on, what shaders are
+///   declared to write there is copied back and landed, dword by dword, as
+///   with the copy-back on (`arena_uploads::pool_back`, [`back_plan`] given
+///   only the set's part of the submission's ranges), before the title's
+///   fence; everything outside the set is left as it was.
+/// - It is *synced* at once: under the same hold of the set's lock as the
+///   join, the title's CPU writes there are sent around what flights in the
+///   air write ([`IN_AIR`]), not around all shaders ever wrote
+///   ([`cpu_sends`]), the bytes that made it join in that same submission.
+///   What shaders wrote there before (never landed: title memory is older)
+///   is sent over in the mirror once, and so is what flights in the air when
+///   it joined write there (planned without its copy-back: counted).
+/// - `VICTORY_POOL_COHERENT_PULL=1` ([`pull_mode`]): a range that joins is
+///   *joining* first (CPU writes still sent around [`GPU_WRITTEN`]), pulled
+///   once out of the mirror after a submission's lists, and at that flight's
+///   landing merged into title memory ([`land_pull`]): a dword shaders were
+///   declared to write takes the mirror's value unless the title's CPU
+///   changed it since the pull was recorded. Then it is synced, and sent
+///   once whole. Shaders' earlier bytes are kept; what the CPU wrote there
+///   until the pull was recorded is lost once (inputs written every frame
+///   come again).
+/// - `VICTORY_POOL_COHERENT_JOIN_WAIT=1` ([`join_wait_on`]): a join waits
+///   for the flights in the air over its range to land.
+/// - A range never leaves the set.
+/// - The set is bounded (`VICTORY_POOL_COHERENT_MAX_MB`, 256 by default):
+///   past it no range joins, said once; near the whole pool it would cost as
+///   much as the copy-back.
+/// - `VICTORY_POOL_BACK=1`: all of the pool is coherent already, and this is
+///   off.
+///
+/// What the CPU reads but never writes is not found (no read is watched):
+/// that would take the copy-back, or page guards.
+pub(crate) fn coherent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    pool_on() && !back_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COHERENT").is_some_and(|v| v == "1"))
+}
+
+/// The most bytes the coherent set holds (`VICTORY_POOL_COHERENT_MAX_MB`,
+/// MiB; 256).
+fn coherent_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| coherent_most_by(std::env::var("VICTORY_POOL_COHERENT_MAX_MB").ok().as_deref()))
+}
+
+/// [`coherent_most`] for a value of `VICTORY_POOL_COHERENT_MAX_MB`.
+fn coherent_most_by(v: Option<&str>) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256) << 20
+}
+
+/// The coherent set ([`coherent_on`]): its ranges (title address, end),
+/// each in one of three maps, apart and not touching within each.
+struct Coherent {
+    /// Kept the same both ways: CPU writes sent around [`IN_AIR`].
+    synced: BTreeMap<usize, usize>,
+    /// Joined, waiting for their pull: CPU writes still sent around
+    /// [`GPU_WRITTEN`].
+    joining: BTreeMap<usize, usize>,
+    /// Taken from `joining` for the pull in the air ([`PULL`]).
+    pulling: Vec<(usize, usize)>,
+    /// The bytes of all three.
+    bytes: usize,
+    /// The cap was reached and said.
+    full_said: bool,
+}
+
+static COHERENT: Mutex<Coherent> =
+    Mutex::new(Coherent { synced: BTreeMap::new(), joining: BTreeMap::new(), pulling: Vec::new(), bytes: 0, full_said: false });
+
+/// What the joins of one sweep did ([`Coherent::join`]).
+#[derive(Debug, Default, PartialEq)]
+struct Joined {
+    blocks: u64,
+    bytes: u64,
+    /// Bytes that would have joined, past the cap.
+    refused: u64,
+    /// The ranges that joined (title address, end).
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Coherent {
+    /// The parts of `[a, b)` in none of the set's ranges, in order.
+    fn not_held(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
+        let mut parts = outside(&self.synced, a, b);
+        parts = parts.into_iter().flat_map(|(x, y)| outside(&self.joining, x, y)).collect();
+        for &(p, q) in &self.pulling {
+            parts = parts
+                .into_iter()
+                .flat_map(|(x, y)| {
+                    if q <= x || p >= y {
+                        vec![(x, y)]
+                    } else {
+                        [(x, p.max(x)), (q.min(y), y)].into_iter().filter(|(s, e)| s < e).collect()
+                    }
+                })
+                .collect();
+        }
+        parts
+    }
+
+    /// The title's CPU wrote `blocks` (title address, end): those that meet
+    /// `gpu` (what shaders were ever declared to write) join, as far as
+    /// `most` bytes of set go: `synced` at once, else joining (for a pull).
+    fn join(&mut self, gpu: &BTreeMap<usize, usize>, blocks: &[(usize, usize)], most: usize, synced: bool) -> Joined {
+        let mut joined = Joined::default();
+        for &(a, b) in blocks {
+            if !meets(gpu, a, b) {
+                continue;
+            }
+            let new = self.not_held(a, b);
+            let n: usize = new.iter().map(|(x, y)| y - x).sum();
+            if n == 0 {
+                continue;
+            }
+            if self.bytes + n > most {
+                joined.refused += n as u64;
+                continue;
+            }
+            for (x, y) in new {
+                insert(if synced { &mut self.synced } else { &mut self.joining }, x, y);
+                joined.ranges.push((x, y));
+            }
+            self.bytes += n;
+            joined.blocks += 1;
+            joined.bytes += n as u64;
+        }
+        joined
+    }
+
+    /// The parts of `ranges` (title address, end) inside the set, any state.
+    fn clip(&self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(a, b) in ranges {
+            out.extend(inside(&self.synced, a, b));
+            out.extend(inside(&self.joining, a, b));
+            out.extend(self.pulling.iter().map(|&(p, q)| (p.max(a), q.min(b))).filter(|(x, y)| x < y));
+        }
+        out
+    }
+
+    /// Up to `most` bytes of `joining`, in address order, moved to
+    /// `pulling` (a range split where the bytes end); the moved ranges.
+    fn take_joining(&mut self, most: usize) -> Vec<(usize, usize)> {
+        let mut left = most;
+        while left > 0 {
+            let Some((&a, &b)) = self.joining.iter().next() else {
+                break;
+            };
+            self.joining.remove(&a);
+            let end = b.min(a + left);
+            if end < b {
+                self.joining.insert(end, b);
+            }
+            self.pulling.push((a, end));
+            left -= end - a;
+        }
+        self.pulling.clone()
+    }
+
+    /// The pull landed: what it took is synced.
+    fn pulled(&mut self) {
+        for (a, b) in std::mem::take(&mut self.pulling) {
+            insert(&mut self.synced, a, b);
+        }
+    }
+
+    /// The pull did not go out: what it took is joining again.
+    fn unpulled(&mut self) {
+        for (a, b) in std::mem::take(&mut self.pulling) {
+            insert(&mut self.joining, a, b);
+        }
+    }
+}
+
+/// The parts of `[at, end)` the ranges of `set` cover, in order.
+fn inside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> =
+        set.range(..end).rev().take_while(|&(_, &e)| e > at).map(|(&a, &b)| (a.max(at), b.min(end))).collect();
+    out.reverse();
+    out
+}
+
+/// The title's CPU wrote `[at, end)` of the pool: the parts to send, and of
+/// their bytes those [`GPU_WRITTEN`] would have left out (the bytes the set
+/// brings). In synced ranges around what flights in the air write
+/// (`in_air`); elsewhere around all shaders were ever declared to write
+/// (`gpu`), as without the set.
+fn cpu_sends(gpu: &BTreeMap<usize, usize>, in_air: &BTreeMap<usize, usize>, synced: &BTreeMap<usize, usize>, at: usize, end: usize) -> (Vec<(usize, usize)>, usize) {
+    let mut out = Vec::new();
+    for (a, b) in outside(synced, at, end) {
+        out.extend(outside(gpu, a, b));
+    }
+    let mut brought = 0;
+    for (a, b) in inside(synced, at, end) {
+        for (x, y) in outside(in_air, a, b) {
+            brought += (y - x) - outside(gpu, x, y).iter().map(|(s, e)| e - s).sum::<usize>();
+            out.push((x, y));
+        }
+    }
+    out.sort_unstable();
+    (out, brought)
+}
+
+/// [`mark_cpu`] with the coherent set (`co`, its lock held): the title's
+/// CPU wrote `[at, at + len)` of the pool.
+fn mark_cpu_in(co: &Coherent, made: &Made, at: usize, len: usize) {
+    let air = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (send, brought) = cpu_sends(&gpu, &air, &co.synced, at, at + len);
+    // A synced range is never sent where a flight in the air writes it.
+    debug_assert!(send.iter().all(|&(a, b)| !meets(&air, a, b) || !meets(&co.synced, a, b)));
+    drop((gpu, air));
+    COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
+    for (from, to) in send {
+        mark(made, from, to - from);
+    }
+}
+
+/// The coherent set's tallies since the last line: blocks joined, their
+/// bytes, bytes refused past the cap, bytes of CPU writes sent that would
+/// have been left out (H2), bytes of declared shader writes copied back in
+/// the set, bytes pulled, bytes the pulls put into title memory, pulls.
+static COH: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const COH_JOINS: usize = 0;
+const COH_JOINED: usize = 1;
+const COH_REFUSED: usize = 2;
+const COH_BROUGHT: usize = 3;
+const COH_BACK: usize = 4;
+const COH_PULLED: usize = 5;
+const COH_MERGED: usize = 6;
+const COH_PULLS: usize = 7;
+
+/// Joins with flights in the air that were declared to write over the range
+/// (planned without its copy-back: their writes there do not land); the
+/// microseconds [`join_wait`] waited, and its waits that gave up; the
+/// microseconds landing took (pull and copy-back, before the title's fence).
+const COH_AIR_JOINS: usize = 8;
+const COH_WAIT_US: usize = 9;
+const COH_WAIT_GAVE_UP: usize = 10;
+const COH_LAND_US: usize = 11;
+
+/// `VICTORY_POOL_COHERENT_PULL=1` (off by default): a range that joins is
+/// pulled out of the mirror and merged into title memory before it is synced
+/// ([`land_pull`]). Off, it is synced at once, in the sweep that joined it:
+/// the bytes the title's CPU just wrote there are sent in that submission
+/// and none is ever left out, but what shaders wrote there before (never
+/// landed: title memory is older) is sent over in the mirror once. On,
+/// shaders' earlier bytes are kept, and the CPU's writes there in the
+/// submissions until the pull lands are left out once.
+fn pull_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COHERENT_PULL").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_POOL_COHERENT_JOIN_WAIT=1` (off by default): a sweep whose
+/// blocks would join over ranges flights in the air were declared to write
+/// waits (at most 250 ms) until those flights have landed, before it joins
+/// and sends. It does not land their writes there (they were planned
+/// without the copy-back): it only orders the join after them.
+fn join_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COHERENT_JOIN_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// The pool ranges each submission not yet landed declares shaders write
+/// (all of them, not only the set's), by number: recorded by
+/// `arena_uploads::pool_back`, dropped at landing ([`land_backs`]).
+static DECLARED: Mutex<Vec<(u64, BTreeMap<usize, usize>)>> = Mutex::new(Vec::new());
+
+/// The highest submission landed, and its condition ([`join_wait`]).
+static LANDED: Mutex<u64> = Mutex::new(0);
+static LANDED_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Submission `number` declares shaders write `ranges` (title address, end)
+/// over the pool ([`DECLARED`]).
+pub(crate) fn coherent_declared(number: u64, ranges: &[(usize, usize)]) {
+    if !coherent_on() || ranges.is_empty() {
+        return;
+    }
+    let mut set = BTreeMap::new();
+    for &(a, b) in ranges {
+        insert(&mut set, a, b);
+    }
+    let mut d = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+    // (Without the relay nothing lands them: the oldest go.)
+    if d.len() >= 64 {
+        d.remove(0);
+    }
+    d.push((number, set));
+}
+
+/// The newest submission in the air declared to write over `[a, b)`, if any.
+fn in_air_over(declared: &[(u64, BTreeMap<usize, usize>)], a: usize, b: usize) -> Option<u64> {
+    declared.iter().filter(|(_, set)| meets(set, a, b)).map(|(n, _)| *n).max()
+}
+
+/// The flights up to `upto` landed: [`DECLARED`] forgets them, and a
+/// [`join_wait`] waiting for them goes on.
+fn coherent_landed(upto: u64) {
+    DECLARED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(n, _)| *n > upto);
+    let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    *landed = (*landed).max(upto);
+    LANDED_CV.notify_all();
+}
+
+/// Waits (no lock of ours held, at most 250 ms) until submission `number`
+/// has landed.
+fn join_wait(number: u64) {
+    let started = std::time::Instant::now();
+    let landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let (_landed, timeout) = LANDED_CV
+        .wait_timeout_while(landed, std::time::Duration::from_millis(250), |l| *l < number)
+        .unwrap_or_else(|e| e.into_inner());
+    if timeout.timed_out() {
+        COH[COH_WAIT_GAVE_UP].fetch_add(1, Relaxed);
+    }
+    COH[COH_WAIT_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// [`sweep_pool`] found the title's CPU wrote `blocks`: those over what
+/// shaders were declared to write join the set, and then every block's
+/// bytes are marked to be sent, all under one hold of the set's lock (so no
+/// send sees the set between a join and its filter). Joined synced at once
+/// (in that same submission, around [`IN_AIR`]), or joining with
+/// [`pull_mode`].
+fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
+    if join_wait_on() {
+        // What would join, and the newest flight in the air over it.
+        let newest = {
+            let co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+            let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            let joining: Vec<(usize, usize)> = blocks.iter().copied().filter(|&(a, b)| meets(&gpu, a, b) && !co.not_held(a, b).is_empty()).collect();
+            drop((gpu, co));
+            let declared = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+            joining.iter().filter_map(|&(a, b)| in_air_over(&declared, a, b)).max()
+        };
+        if let Some(number) = newest {
+            join_wait(number);
+        }
+    }
+    let mut co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let joined = co.join(&gpu, blocks, coherent_most(), !pull_mode());
+    drop(gpu);
+    if !joined.ranges.is_empty() {
+        let declared = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+        let air = joined.ranges.iter().filter(|&&(a, b)| in_air_over(&declared, a, b).is_some()).count();
+        COH[COH_AIR_JOINS].fetch_add(air as u64, Relaxed);
+    }
+    for &(from, to) in blocks {
+        mark_cpu_in(&co, made, from, to - from);
+    }
+    COH[COH_JOINS].fetch_add(joined.blocks, Relaxed);
+    COH[COH_JOINED].fetch_add(joined.bytes, Relaxed);
+    COH[COH_REFUSED].fetch_add(joined.refused, Relaxed);
+    if joined.refused > 0 && !co.full_said {
+        co.full_said = true;
+        tracing::warn!(
+            mb = co.bytes >> 20,
+            most_mb = coherent_most() >> 20,
+            "pool coherent set: full (VICTORY_POOL_COHERENT_MAX_MB); no more ranges join, the title's CPU writes over shader writes elsewhere are left out as before. \
+             Near the whole pool it costs what VICTORY_POOL_BACK=1 does"
+        );
+    }
+}
+
+/// The part of the submission's declared shader writes `ranges` (title
+/// address, end) that lies in the coherent set: copied back and landed.
+pub(crate) fn coherent_clip(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let clipped = COHERENT.lock().unwrap_or_else(|e| e.into_inner()).clip(&ranges);
+    COH[COH_BACK].fetch_add(clipped.iter().map(|(a, b)| (b - a) as u64).sum(), Relaxed);
+    clipped
+}
+
+/// The bytes a pull takes at most (its buffer's size).
+pub(crate) const PULL_BYTES: usize = 16 << 20;
+
+/// A pull ([`pull_due`]): the mirror's bytes of joining ranges to copy out
+/// after a submission's lists (title address, bytes, window, offset in it),
+/// and title memory over them as it was when it was recorded.
+pub(crate) struct PullPlan {
+    pub(crate) parts: Vec<(usize, usize, ID3D12Resource, u64)>,
+    before: Vec<u8>,
+}
+
+/// The pull in the air: its submission, the mapping it is copied into, its
+/// parts (title address, bytes, offset there) and title memory before.
+struct Pull {
+    number: u64,
+    data: usize,
+    items: Vec<(usize, usize, usize)>,
+    before: Vec<u8>,
+}
+
+static PULL: Mutex<Option<Pull>> = Mutex::new(None);
+
+/// Whether joining ranges are to be pulled at this submission (none in the
+/// air): then up to [`PULL_BYTES`] of them, in tiles with memory and cut at
+/// the windows, with title memory over them read now. Ranges with no memory
+/// under them have nothing in the mirror: synced at once.
+pub(crate) fn pull_due() -> Option<PullPlan> {
+    if !coherent_on() {
+        return None;
+    }
+    let made = POOL.get().and_then(Option::as_ref)?;
+    if PULL.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return None;
+    }
+    let mut co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+    if co.joining.is_empty() || !co.pulling.is_empty() {
+        return None;
+    }
+    let taken = co.take_joining(PULL_BYTES);
+    let mut parts = Vec::new();
+    for (a, b) in taken {
+        let (mut at, b) = (a.max(made.at), b.min(made.at + made.len));
+        while at < b {
+            let stop = b.min(made.at + ((at - made.at) / WINDOW + 1) * WINDOW);
+            for (x, y) in committed_cut(made.at, at, stop, &made.committed) {
+                if let Some((window, offset)) = made.window_of(x) {
+                    parts.push((x, y - x, window.buffer.clone(), offset));
+                }
+            }
+            at = stop;
+        }
+    }
+    if parts.is_empty() {
+        co.pulled();
+        return None;
+    }
+    drop(co);
+    let total: usize = parts.iter().map(|p| p.1).sum();
+    let mut before = vec![0u8; total];
+    let safe = crate::safecopy::on();
+    let mut off = 0;
+    for &(title, len, _, _) in &parts {
+        let dst = before[off..off + len].as_mut_ptr();
+        if safe {
+            // SAFETY: title memory through the guarded copy into our buffer.
+            // (Not read: zeros, and the merge leaves those dwords alone
+            // unless they read as zero later too.)
+            let _ = unsafe { crate::safecopy::copy(dst, title as *const u8, len) };
+        } else {
+            // SAFETY: title memory committed under the mirror's tiles (a
+            // copy over the mirror holds it); our buffer, `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(title as *const u8, dst, len) };
+        }
+        off += len;
+    }
+    Some(PullPlan { parts, before })
+}
+
+/// The pull was recorded for submission `number`, copied into `data`.
+pub(crate) fn pull_sent(number: u64, data: usize, plan: PullPlan) {
+    let mut at = 0usize;
+    let items = plan
+        .parts
+        .iter()
+        .map(|&(title, len, _, _)| {
+            at += len;
+            (title, len, at - len)
+        })
+        .collect();
+    COH[COH_PULLED].fetch_add(at as u64, Relaxed);
+    COH[COH_PULLS].fetch_add(1, Relaxed);
+    *PULL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pull { number, data, items, before: plan.before });
+}
+
+/// No pull went out after all: its ranges wait for the next.
+pub(crate) fn pull_dropped() {
+    COHERENT.lock().unwrap_or_else(|e| e.into_inner()).unpulled();
+}
+
+/// The dwords to put into title memory: where title memory (`now`) is
+/// what it was when the pull was recorded (`before`) and the mirror's
+/// (`mirror`) differs, as runs of dword indices (from, to).
+fn merge_runs(before: &[u32], now: &[u32], mirror: &[u32]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, ((b, n), m)) in before.iter().zip(now).zip(mirror).enumerate() {
+        if b == n && m != n {
+            match out.last_mut() {
+                Some(last) if last.1 == i => last.1 = i + 1,
+                _ => out.push((i, i + 1)),
+            }
+        }
+    }
+    out
+}
+
+/// The flights up to `upto` have run: the pull among them, if any, merged
+/// into title memory where shaders were declared to write ([`merge_runs`]);
+/// its ranges are synced, and sent once whole.
+fn land_pull(upto: u64) {
+    let pull = {
+        let mut p = PULL.lock().unwrap_or_else(|e| e.into_inner());
+        if p.as_ref().is_none_or(|p| p.number > upto) {
+            return;
+        }
+        p.take()
+    };
+    let Some(pull) = pull else {
+        return;
+    };
+    let safe = crate::safecopy::on();
+    // Of each part, what shaders were declared to write: only there can the
+    // mirror be newer than title memory.
+    let parts: Vec<(usize, usize, usize)> = {
+        let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        pull.items
+            .iter()
+            .flat_map(|&(title, len, off)| {
+                // (Whole dwords: the pool's ranges are on 4 KiB.)
+                inside(&gpu, title, title + len).into_iter().map(move |(a, b)| (a & !3, (b + 3) & !3, off + (a & !3) - title))
+            })
+            .collect()
+    };
+    let mut put = 0u64;
+    let mut pages: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut now: Vec<u32> = Vec::new();
+    for (a, b, off) in parts {
+        let words = (b - a) / 4;
+        now.clear();
+        now.resize(words, 0);
+        let read = if safe {
+            // SAFETY: title memory through the guarded copy into our buffer.
+            unsafe { crate::safecopy::copy(now.as_mut_ptr().cast(), a as *const u8, words * 4) }
+        } else {
+            // SAFETY: title memory committed under the mirror's tiles; ours.
+            unsafe { std::ptr::copy_nonoverlapping(a as *const u8, now.as_mut_ptr().cast(), words * 4) };
+            true
+        };
+        if !read {
+            continue;
+        }
+        // SAFETY: the pull's buffer, landed (the flight ran) and ours; the
+        // part lies in it (its items' offsets and bytes).
+        let mirror = unsafe { std::slice::from_raw_parts((pull.data + off) as *const u32, words) };
+        let before: Vec<u32> = pull.before[off..off + words * 4].chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+        for (from, to) in merge_runs(&before, &now, mirror) {
+            let (src, dst, n) = ((pull.data + off + from * 4) as *const u8, (a + from * 4) as *mut u8, (to - from) * 4);
+            let done = if safe {
+                // SAFETY: from our buffer into title memory through the
+                // guarded copy.
+                unsafe { crate::safecopy::copy(dst, src, n) }
+            } else {
+                // SAFETY: as above; title memory committed.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+                true
+            };
+            if done {
+                put += n as u64;
+                pages.extend((a + from * 4) / 4096..=(a + to * 4 - 1) / 4096);
+            }
+        }
+    }
+    COH[COH_MERGED].fetch_add(put, Relaxed);
+    tell_landed(pages);
+    let ranges = {
+        let mut co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = co.pulling.clone();
+        co.pulled();
+        ranges
+    };
+    // Synced now: sent whole once (around what is in the air), so that the
+    // title's writes left out while it was joining reach the mirror.
+    if let Some(made) = POOL.get().and_then(Option::as_ref) {
+        for (a, b) in ranges {
+            mark_cpu(made, a, b - a);
+        }
+    }
+}
+
+/// The coherent set's line ([`line`]).
+fn coherent_line(frames: f64) {
+    if !coherent_on() {
+        return;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let [joins, joined, refused, brought, back, pulled, merged, pulls, air_joins, wait_us, gave_up, land_us] = std::array::from_fn(|i| COH[i].swap(0, Relaxed));
+    let co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+    let mb = |set: &BTreeMap<usize, usize>| set.iter().map(|(a, b)| b - a).sum::<usize>() as f64 / f64::from(1 << 20);
+    let (synced, joining, pulling) = (mb(&co.synced), mb(&co.joining), co.pulling.iter().map(|(a, b)| b - a).sum::<usize>() as f64 / f64::from(1 << 20));
+    let ranges = co.synced.len() + co.joining.len() + co.pulling.len();
+    drop(co);
+    tracing::info!(
+        "pool coherent set (VICTORY_POOL_COHERENT): {:.1} MB in {ranges} ranges ({synced:.1} synced, {joining:.1} joining, {pulling:.1} pulling; at most {} MB); \
+         a frame: {:.2} blocks joined ({:.3} MB), {:.3} MB refused past the cap; {:.3} MB of the title's CPU writes sent that were left out before; \
+         {:.2} MB of declared shader writes copied back in it, {:.2} ms landing (pull and copy-back, before the title's fence); {:.2} pulls ({:.3} MB), {:.4} MB put into title memory by them; \
+         since the last line: {air_joins} joins over ranges flights in the air were declared to write (their writes there do not land), {:.1} ms waited for them, {gave_up} waits gave up (VICTORY_POOL_COHERENT_JOIN_WAIT)",
+        synced + joining + pulling,
+        coherent_most() >> 20,
+        per(joins),
+        per(joined) / 1e6,
+        per(refused) / 1e6,
+        per(brought) / 1e6,
+        per(back) / 1e6,
+        per(land_us) / 1e3,
+        per(pulls),
+        per(pulled) / 1e6,
+        per(merged) / 1e6,
+        wait_us as f64 / 1e3,
+    );
 }
 
 /// `VICTORY_POOL_VERIFY=1` (off by default): every 2 s a slice of the pool's
@@ -1919,6 +2582,11 @@ fn verify_land(upto: u64) {
 /// `[at, at + len)` of the pool is to be sent, but for what shaders were ever
 /// declared to write there (the card's: see [`land_backs`]).
 fn mark_cpu(made: &Made, at: usize, len: usize) {
+    if coherent_on() {
+        let co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+        mark_cpu_in(&co, made, at, len);
+        return;
+    }
     // (Without the copy-back nothing lands: title memory is older than the
     // mirror wherever shaders were ever declared to write, for good.)
     let gpu = if back_on() { IN_AIR.lock() } else { GPU_WRITTEN.lock() }.unwrap_or_else(|e| e.into_inner());
@@ -2001,6 +2669,7 @@ pub(crate) fn line(frames: f64) {
     let [buffers, textures, detiled, sent, bytes, us, submissions, mappings, sweep_us, shader, clobbered, back_read, back_put, back_us, back_lost, tex_gpu, tex_gpu_bytes, swept, send_us, pool_back_us, plan_us, take_us, record_us, parts, made_copy, made_out, skipped, skipped_bytes, guard_pool, guard_else, r0, b0, u0, r1, b1, u1, r2, b2, u2] =
         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     census_write();
+    coherent_line(frames);
     kinds_line();
     if pool_on() {
         tracing::info!("refreshes elsewhere that copied, per frame, by 64 MiB of address:{}", elsewhere_line(frames));
@@ -2274,6 +2943,184 @@ mod tests {
         assert_eq!(outside(&set, 50, 100), [(50, 100)], "ending where one begins");
         assert_eq!(outside(&set, 400, 450), [(400, 450)], "beginning where one ends");
         assert_eq!(outside(&BTreeMap::new(), 5, 10), [(5, 10)]);
+    }
+
+    /// The copy-back's pieces are cut by the tiles with memory, not kept or
+    /// dropped by their first tile's.
+    #[test]
+    fn the_copy_backs_pieces_are_cut_by_committed_tiles() {
+        let t = TILE;
+        let bits: Box<[AtomicU64]> = (0..2).map(|_| AtomicU64::new(0)).collect();
+        // tiles 0, 1, 3 and 5 have memory; 2 and 4 none
+        for tile in [0usize, 1, 3, 5] {
+            bits[tile / 64].fetch_or(1 << (tile % 64), SeqCst);
+        }
+        assert_eq!(committed_cut(POOL, POOL, POOL + 6 * t, &bits), [(POOL, POOL + 2 * t), (POOL + 3 * t, POOL + 4 * t), (POOL + 5 * t, POOL + 6 * t)]);
+        // starting in a tile with none: what follows in tiles with memory stays
+        // (it was dropped whole before)
+        assert_eq!(committed_cut(POOL, POOL + 2 * t + 256, POOL + 4 * t, &bits), [(POOL + 3 * t, POOL + 4 * t)]);
+        // starting in one with memory: the tiles with none after it go (they
+        // were read before)
+        assert_eq!(committed_cut(POOL, POOL + t + 512, POOL + 2 * t + 768, &bits), [(POOL + t + 512, POOL + 2 * t)]);
+        // inside one tile, both ends kept
+        assert_eq!(committed_cut(POOL, POOL + 3 * t + 256, POOL + 3 * t + 1024, &bits), [(POOL + 3 * t + 256, POOL + 3 * t + 1024)]);
+        assert!(committed_cut(POOL, POOL + 4 * t, POOL + 5 * t, &bits).is_empty());
+        assert!(committed_cut(POOL, POOL + t, POOL + t, &bits).is_empty());
+    }
+
+    fn coherent() -> Coherent {
+        Coherent { synced: BTreeMap::new(), joining: BTreeMap::new(), pulling: Vec::new(), bytes: 0, full_said: false }
+    }
+
+    fn set_of(r: &[(usize, usize)]) -> BTreeMap<usize, usize> {
+        let mut set = BTreeMap::new();
+        for &(a, b) in r {
+            insert(&mut set, a, b);
+        }
+        set
+    }
+
+    fn list_of(set: &BTreeMap<usize, usize>) -> Vec<(usize, usize)> {
+        set.iter().map(|(&a, &b)| (a, b)).collect()
+    }
+
+    /// A block the title's CPU wrote joins only over what shaders were
+    /// declared to write, once, and only up to the cap.
+    #[test]
+    fn a_written_block_joins_the_set_only_over_shader_writes() {
+        const B: usize = 64 << 10;
+        let gpu = set_of(&[(POOL + 100, POOL + 2 * B), (POOL + 10 * B, POOL + 11 * B)]);
+        let mut co = coherent();
+        let blocks = [(POOL, POOL + B), (POOL + B, POOL + 2 * B), (POOL + 5 * B, POOL + 6 * B)];
+        let j = co.join(&gpu, &blocks, 256 << 20, true);
+        assert_eq!((j.blocks, j.bytes, j.refused), (2, 2 * B as u64, 0));
+        assert_eq!(list_of(&co.synced), [(POOL, POOL + 2 * B)], "the block apart from shader writes stays out");
+        assert!(co.joining.is_empty());
+        assert_eq!(co.bytes, 2 * B);
+        // again: nothing new
+        assert_eq!(co.join(&gpu, &blocks, 256 << 20, true), Joined::default());
+        // past the cap: refused, counted, the set unchanged
+        let j = co.join(&gpu, &[(POOL + 10 * B, POOL + 11 * B)], 2 * B + B / 2, true);
+        assert_eq!((j.blocks, j.refused), (0, B as u64));
+        assert_eq!(co.bytes, 2 * B);
+        // for a pull: joining, not synced
+        let j = co.join(&gpu, &[(POOL + 10 * B, POOL + 11 * B)], 256 << 20, false);
+        assert_eq!(j.ranges, [(POOL + 10 * B, POOL + 11 * B)]);
+        assert_eq!(list_of(&co.joining), [(POOL + 10 * B, POOL + 11 * B)]);
+        assert_eq!(list_of(&co.synced), [(POOL, POOL + 2 * B)]);
+        // a joining (or pulling) range is held: it does not join twice
+        assert!(co.not_held(POOL + 10 * B, POOL + 11 * B).is_empty());
+        assert_eq!(co.not_held(POOL, POOL + 12 * B), [(POOL + 2 * B, POOL + 10 * B), (POOL + 11 * B, POOL + 12 * B)]);
+    }
+
+    /// The copy-back is planned only over the set's part of a submission's
+    /// declared writes, whatever the state of the set's ranges.
+    #[test]
+    fn the_copy_back_is_clipped_to_the_set() {
+        let mut co = coherent();
+        insert(&mut co.synced, 1000, 2000);
+        insert(&mut co.joining, 3000, 4000);
+        co.pulling.push((5000, 6000));
+        let clipped = co.clip(&[(0, 1500), (1800, 3500), (5500, 9000), (7000, 8000)]);
+        assert_eq!(clipped, [(1000, 1500), (1800, 2000), (3000, 3500), (5500, 6000)]);
+        assert!(coherent().clip(&[(0, 9000)]).is_empty(), "an empty set copies nothing back");
+    }
+
+    /// A pull takes joining ranges up to its bytes; landed they are synced,
+    /// dropped they are joining again.
+    #[test]
+    fn a_pull_takes_joining_ranges_and_syncs_them() {
+        let mut co = coherent();
+        insert(&mut co.joining, 0, 100);
+        insert(&mut co.joining, 200, 400);
+        assert_eq!(co.take_joining(150), [(0, 100), (200, 250)]);
+        assert_eq!(list_of(&co.joining), [(250, 400)]);
+        co.unpulled();
+        assert!(co.pulling.is_empty());
+        assert_eq!(list_of(&co.joining), [(0, 100), (200, 400)]);
+        assert_eq!(co.take_joining(1000), [(0, 100), (200, 400)]);
+        co.pulled();
+        assert!(co.joining.is_empty() && co.pulling.is_empty());
+        assert_eq!(list_of(&co.synced), [(0, 100), (200, 400)]);
+    }
+
+    /// The title's CPU writes: around what shaders ever wrote outside the
+    /// set, around what flights in the air write inside it; the bytes the
+    /// set brings counted.
+    #[test]
+    fn the_titles_writes_are_filtered_by_flights_in_the_air_only_in_the_set() {
+        let gpu = set_of(&[(100, 900)]);
+        let in_air = set_of(&[(150, 200), (650, 700)]);
+        let synced = set_of(&[(0, 400)]);
+        let (send, brought) = cpu_sends(&gpu, &in_air, &synced, 0, 1000);
+        // in the set: all but 150..200; outside: all but 400..900
+        assert_eq!(send, [(0, 150), (200, 400), (900, 1000)]);
+        assert_eq!(brought, (150 - 100) + (400 - 200), "the set's bytes over shader writes");
+        // no set: as without it (around all shader writes)
+        let (send, brought) = cpu_sends(&gpu, &in_air, &BTreeMap::new(), 0, 1000);
+        assert_eq!(send, outside(&gpu, 0, 1000));
+        assert_eq!(brought, 0);
+        // all synced, nothing in the air: all of it
+        assert_eq!(cpu_sends(&gpu, &BTreeMap::new(), &set_of(&[(0, 1000)]), 0, 1000).0, [(0, 1000)]);
+    }
+
+    /// Frame-ahead: a synced range is never sent where a flight in the air
+    /// writes it, however the ranges fall.
+    #[test]
+    fn a_synced_range_is_never_sent_under_a_flight_in_the_air() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..500 {
+            let mut make = |k: usize| {
+                let mut set = BTreeMap::new();
+                for _ in 0..k {
+                    let a = next(4000);
+                    insert(&mut set, a, a + 1 + next(300));
+                }
+                set
+            };
+            let (gpu, in_air, synced) = (make(6), make(4), make(5));
+            let (at, end) = (next(2000), 2000 + next(2500));
+            let (send, _) = cpu_sends(&gpu, &in_air, &synced, at, end);
+            for &(a, b) in &send {
+                assert!(a < b && a >= at && b <= end);
+                assert!(!(meets(&synced, a, b) && meets(&in_air, a, b)), "{a}..{b} synced under a flight in the air");
+                assert!(meets(&synced, a, b) || !meets(&gpu, a, b), "{a}..{b} outside the set over shader writes");
+            }
+        }
+    }
+
+    /// The pull's merge: the mirror's dwords where title memory has not
+    /// moved since the pull was recorded; the title's later writes stay.
+    #[test]
+    fn the_pull_merges_the_mirror_where_title_memory_did_not_move() {
+        let before = [1, 2, 3, 4, 5, 6];
+        let now = [1, 9, 3, 4, 5, 6];
+        let mirror = [7, 8, 3, 0, 0, 6];
+        // 0: mirror's; 1: the title moved, kept; 2: same; 3, 4: mirror's; 5: same
+        assert_eq!(merge_runs(&before, &now, &mirror), [(0, 1), (3, 5)]);
+        assert!(merge_runs(&before, &before, &before).is_empty());
+    }
+
+    #[test]
+    fn joins_see_the_flights_in_the_air_over_them() {
+        let declared = vec![(7, set_of(&[(0, 100)])), (8, set_of(&[(50, 60), (500, 600)])), (9, set_of(&[(1000, 1100)]))];
+        assert_eq!(in_air_over(&declared, 55, 58), Some(8));
+        assert_eq!(in_air_over(&declared, 0, 10), Some(7));
+        assert_eq!(in_air_over(&declared, 200, 300), None);
+        assert_eq!(in_air_over(&[], 0, usize::MAX), None);
+    }
+
+    #[test]
+    fn the_coherent_sets_cap_is_read_in_mib() {
+        assert_eq!(coherent_most_by(None), 256 << 20);
+        assert_eq!(coherent_most_by(Some(" 64 ")), 64 << 20);
+        assert_eq!(coherent_most_by(Some("lots")), 256 << 20);
     }
 
     /// The write watch's pages are 64 KiB blocks by number; the pool's sent

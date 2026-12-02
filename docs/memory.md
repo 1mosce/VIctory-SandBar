@@ -163,6 +163,22 @@ texture readers. That copy-back is recorded off the hot path (its time on the
 submitting thread went from 6.4-10.7 ms to 1.3-1.5 ms a frame), but its kept
 buffers cost VRAM: leaving it out uses about 700 MB less video memory.
 
+Without the copy-back, faces stay frozen in their rest pose (issues #8, #9,
+#11): shaders are declared to write ~2.7 GB a frame over the pool in coarse
+ranges, and the title's CPU writes inside them (per-frame inputs, it seems)
+never reach the mirror. `VICTORY_POOL_COHERENT=1` (off by default, only with
+`VICTORY_POOL_BACK=0`) keeps a **coherent set**: a 64 KiB block joins when the
+sweep finds the title's CPU wrote it over declared shader writes. Inside the
+set the pool behaves as with `VICTORY_POOL_BACK=1` (CPU writes sent around the
+flights in the air, shader writes copied back and landed); outside it nothing
+changes. The set only grows, up to `VICTORY_POOL_COHERENT_MAX_MB` (256 by
+default). `VICTORY_POOL_COHERENT_PULL=1` merges a joining block's earlier
+shader writes into title memory before it is synced;
+`VICTORY_POOL_COHERENT_JOIN_WAIT=1` makes a join wait for the flights in the
+air over its block. The log line `pool coherent set (VICTORY_POOL_COHERENT)`
+gives its size, joins, the CPU bytes it sends that were dropped before, and the
+landing time.
+
 ### Arena upload-on-write: the 16 GiB arena refreshed by notices
 
 `VICTORY_ARENA_UPLOAD=1` (`crates/victory-gpu/src/arena.rs`).
