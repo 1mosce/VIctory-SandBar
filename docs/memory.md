@@ -163,6 +163,47 @@ texture readers. That copy-back is recorded off the hot path (its time on the
 submitting thread went from 6.4-10.7 ms to 1.3-1.5 ms a frame), but its kept
 buffers cost VRAM: leaving it out uses about 700 MB less video memory.
 
+Without the copy-back, faces stay frozen in their rest pose (issues #8, #9,
+#11): shaders are declared to write ~2.7 GB a frame over the pool in coarse
+ranges, and the title's CPU writes inside them (per-frame inputs, it seems)
+never reach the mirror. `VICTORY_POOL_COHERENT=1` (off by default, only with
+`VICTORY_POOL_BACK=0`) keeps a **coherent set**: a 64 KiB block joins when the
+sweep finds the title's CPU wrote it over declared shader writes. Inside the
+set the pool behaves as with `VICTORY_POOL_BACK=1` (CPU writes sent around the
+flights in the air, shader writes copied back and landed); outside it nothing
+changes. The set only grows, up to `VICTORY_POOL_COHERENT_MAX_MB` (256 by
+default). `VICTORY_POOL_COHERENT_PULL=1` merges a joining block's earlier
+shader writes into title memory before it is synced;
+`VICTORY_POOL_COHERENT_JOIN_WAIT=1` makes a join wait for the flights in the
+air over its block. The log line `pool coherent set (VICTORY_POOL_COHERENT)`
+gives its size, joins, the CPU bytes it sends that were dropped before, and the
+landing time.
+
+The set's copy-back is what it costs (Series S spin bench, RTX 3080: 22.2 to
+20.1 fps, ~220 MB of declared shader writes copied back a frame, 5-13 ms of
+landing, +440 MB of video memory). Its other modes, all off by default:
+
+- `VICTORY_POOL_COHERENT_DIFF=1`: nothing is copied back. Each time the sweep
+  finds a block of the set written, it compares the block with a copy kept in
+  the PC's memory (as many bytes as the set) and sends only the dwords the
+  title's CPU changed, joined over gaps of up to 256 bytes where no shader
+  writes. What shaders wrote in the mirror stays wherever the CPU did not
+  write, so title memory being older there does no harm. A block is sent whole
+  once when it joins, as before. If the title's CPU reads what shaders wrote
+  there, it reads old bytes.
+- `VICTORY_POOL_COHERENT_BACK=0`: nothing is copied back, and the set's blocks
+  are sent whole as with the copy-back. A send then carries title memory's old
+  bytes over what shaders wrote in the block.
+- `VICTORY_POOL_COHERENT_NARROW=1`: a block joins only once the title's CPU is
+  seen changing a dword that shaders were declared to write. It is compared
+  with a copy taken at its first write. With the compare, a block that joins
+  this way is never sent whole.
+- `VICTORY_POOL_COHERENT_QUIET_S=N`: a block the title's CPU has not written
+  for N seconds leaves the set.
+
+The line names the mode and gives, a frame, the CPU bytes sent in the set,
+the compare's time and reads, the bytes copied back and the landing time.
+
 ### Arena upload-on-write: the 16 GiB arena refreshed by notices
 
 `VICTORY_ARENA_UPLOAD=1` (`crates/victory-gpu/src/arena.rs`).

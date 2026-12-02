@@ -196,26 +196,100 @@ fn record(host: &Host, copies: &[Copy]) -> Option<ID3D12CommandList> {
 /// memory the CPU reads (`crate::arena::mirror`'s `land_backs` puts them
 /// into title memory once the flight has run). `None`: nothing declared
 /// there, or no memory or pass for it (then nothing lands: counted).
-pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
-    if !crate::arena::mirror::pool_on() {
-        return None;
+///
+/// With the coherent set (`VICTORY_POOL_COHERENT=1` and the copy-back off,
+/// `crate::arena::mirror`'s `coherent_on`) only the set's part of the ranges
+/// is copied back, and a pull of ranges joining it (`pull_due`) is copied
+/// out after the lists too: then the list before may be `None` and the one
+/// after not. In its modes without the copy-back, neither.
+pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> (Option<ID3D12CommandList>, Option<ID3D12CommandList>) {
+    use crate::arena::mirror;
+    if !mirror::pool_on() {
+        return (None, None);
     }
     // What the lists' shaders are declared to write over the mirror (noted
     // as they were recorded), and what steps noted (`Step::GpuWrite`).
-    let mut ranges = crate::arena::mirror::take_pool_writes();
+    let mut ranges = mirror::take_pool_writes();
     for list in runs {
         ranges.extend(list.pool_writes());
     }
-    if ranges.is_empty() {
-        return None;
+    let coherent = mirror::coherent_on();
+    if ranges.is_empty() && !coherent {
+        return (None, None);
     }
-    // Textures detiled from the mirror (`VICTORY_POOL_MIRROR_TEXTURES`) over
-    // these ranges are detiled again by the submissions after this one,
-    // which run behind its writes.
-    crate::arena::mirror::shaders_will_write(&ranges);
-    if !crate::arena::mirror::back_on() {
-        return None;
+    if !ranges.is_empty() {
+        // Textures detiled from the mirror (`VICTORY_POOL_MIRROR_TEXTURES`)
+        // over these ranges are detiled again by the submissions after this
+        // one, which run behind its writes.
+        mirror::shaders_will_write(&ranges);
     }
+    if !mirror::back_on() && !coherent {
+        return (None, None);
+    }
+    let mut pull = None;
+    if coherent {
+        mirror::coherent_declared(number, &ranges);
+        // (`VICTORY_POOL_COHERENT_BACK=0` or `_DIFF=1`: nothing copied back,
+        // no scratch on the card; only what flights in the air declare is
+        // kept, for the set's sends.)
+        if !mirror::coherent_copies_back() {
+            return (None, None);
+        }
+        ranges = mirror::coherent_clip(ranges);
+        pull = mirror::pull_due().and_then(|plan| match pull_buffer(host) {
+            Some(data) => Some((plan, data)),
+            None => {
+                mirror::pull_dropped();
+                None
+            }
+        });
+    }
+    let both = if ranges.is_empty() { None } else { copy_back(host, ranges, number, &mut pull) };
+    match (both, pull) {
+        (Some((first, last)), _) => (Some(first), Some(last)),
+        // (The pull alone, or the copy-back could not record it.)
+        (None, Some((plan, (buffer, data)))) => {
+            let last = record_with(host, |list| {
+                // SAFETY: our buffer; the windows live (the mirror holds
+                // them), read as copy sources after the lists' writes.
+                unsafe {
+                    list.ResourceBarrier(&[uav_all()]);
+                    record_pull(list, &buffer, &plan);
+                }
+            });
+            match last {
+                Some(last) => {
+                    mirror::pull_sent(number, data, plan);
+                    (None, Some(last))
+                }
+                None => {
+                    mirror::pull_dropped();
+                    (None, None)
+                }
+            }
+        }
+        (None, None) => (None, None),
+    }
+}
+
+/// A pull's copies out of the mirror into `buffer`, in its parts' order.
+///
+/// # Safety
+/// `list` is open; the windows and `buffer` live, `buffer` big enough.
+unsafe fn record_pull(list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, plan: &crate::arena::mirror::PullPlan) {
+    let mut at = 0u64;
+    for (_, len, window, offset) in &plan.parts {
+        // SAFETY: the caller's.
+        unsafe { list.CopyBufferRegion(buffer, at, window, *offset, *len as u64) };
+        at += *len as u64;
+    }
+}
+
+/// The copy-back of `ranges` (`pool_back`): the lists before and after the
+/// submission's. A pull, if any, is recorded after (and taken) when the
+/// list after is.
+type PullWith = Option<(crate::arena::mirror::PullPlan, (ID3D12Resource, usize))>;
+fn copy_back(host: &Host, ranges: Vec<(usize, usize)>, number: u64, pull: &mut PullWith) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
     let t0 = std::time::Instant::now();
     let plan = crate::arena::mirror::back_plan(ranges);
     crate::arena::mirror::timed(2, t0);
@@ -303,6 +377,10 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
                     at += *len as u64;
                 }
             }
+            // (The coherent set's pull, beside it.)
+            if let Some((plan, (buffer, _))) = pull.as_ref() {
+                record_pull(list, buffer, plan);
+            }
         }
     });
     let Some(last) = last else {
@@ -321,6 +399,9 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> Option<
             })
             .collect();
         crate::arena::mirror::verify_sent(number, data, runs);
+    }
+    if let Some((plan, (_, data))) = pull.take() {
+        crate::arena::mirror::pull_sent(number, data, plan);
     }
     crate::arena::mirror::timed(4, t0);
     let data = scratch.out_data;
@@ -567,6 +648,21 @@ fn verify_buffer(host: &Host) -> Option<(ID3D12Resource, usize)> {
     static BUFFER: OnceLock<Option<Held>> = OnceLock::new();
     BUFFER
         .get_or_init(|| host.shared_buffer_own(crate::arena::mirror::VERIFY_BYTES as u64).map(|(b, d)| Held(b, d as usize)))
+        .as_ref()
+        .map(|h| (h.0.clone(), h.1))
+}
+
+/// The buffer the coherent set's pulls are copied into (made once; one pull
+/// is in the air at a time): its mapping.
+fn pull_buffer(host: &Host) -> Option<(ID3D12Resource, usize)> {
+    struct Held(ID3D12Resource, usize);
+    // SAFETY: a free-threaded D3D12 object and its mapping.
+    unsafe impl Send for Held {}
+    // SAFETY: as above.
+    unsafe impl Sync for Held {}
+    static BUFFER: OnceLock<Option<Held>> = OnceLock::new();
+    BUFFER
+        .get_or_init(|| host.shared_buffer_own(crate::arena::mirror::PULL_BYTES as u64).map(|(b, d)| Held(b, d as usize)))
         .as_ref()
         .map(|h| (h.0.clone(), h.1))
 }
