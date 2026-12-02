@@ -179,6 +179,31 @@ air over its block. The log line `pool coherent set (VICTORY_POOL_COHERENT)`
 gives its size, joins, the CPU bytes it sends that were dropped before, and the
 landing time.
 
+The set's copy-back is what it costs (Series S spin bench, RTX 3080: 22.2 to
+20.1 fps, ~220 MB of declared shader writes copied back a frame, 5-13 ms of
+landing, +440 MB of video memory). Its other modes, all off by default:
+
+- `VICTORY_POOL_COHERENT_DIFF=1`: nothing is copied back. Each time the sweep
+  finds a block of the set written, it compares the block with a copy kept in
+  the PC's memory (as many bytes as the set) and sends only the dwords the
+  title's CPU changed, joined over gaps of up to 256 bytes where no shader
+  writes. What shaders wrote in the mirror stays wherever the CPU did not
+  write, so title memory being older there does no harm. A block is sent whole
+  once when it joins, as before. If the title's CPU reads what shaders wrote
+  there, it reads old bytes.
+- `VICTORY_POOL_COHERENT_BACK=0`: nothing is copied back, and the set's blocks
+  are sent whole as with the copy-back. A send then carries title memory's old
+  bytes over what shaders wrote in the block.
+- `VICTORY_POOL_COHERENT_NARROW=1`: a block joins only once the title's CPU is
+  seen changing a dword that shaders were declared to write. It is compared
+  with a copy taken at its first write. With the compare, a block that joins
+  this way is never sent whole.
+- `VICTORY_POOL_COHERENT_QUIET_S=N`: a block the title's CPU has not written
+  for N seconds leaves the set.
+
+The line names the mode and gives, a frame, the CPU bytes sent in the set,
+the compare's time and reads, the bytes copied back and the landing time.
+
 ### Arena upload-on-write: the 16 GiB arena refreshed by notices
 
 `VICTORY_ARENA_UPLOAD=1` (`crates/victory-gpu/src/arena.rs`).

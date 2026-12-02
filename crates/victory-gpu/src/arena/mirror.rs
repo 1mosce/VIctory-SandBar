@@ -1836,6 +1836,82 @@ fn coherent_most_by(v: Option<&str>) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256) << 20
 }
 
+/// How the coherent set keeps its ranges ([`coherent_mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// As `VICTORY_POOL_BACK=1` there: the title's CPU writes sent whole (a
+    /// 64 KiB block of the write watch's) around what flights in the air
+    /// write ([`IN_AIR`]), declared shader writes copied back and landed.
+    Back,
+    /// `VICTORY_POOL_COHERENT_BACK=0`: the sends as with [`Mode::Back`]
+    /// (around what flights in the air were declared to write,
+    /// [`DECLARED_AIR`]), nothing copied back. Title memory stays older than
+    /// the mirror where shaders wrote, so a block's send carries those old
+    /// bytes over what shaders wrote there before.
+    SendOnly,
+    /// `VICTORY_POOL_COHERENT_DIFF=1`: nothing copied back, and in the set
+    /// only the dwords the title's CPU changed are sent, found by comparing
+    /// the block with a copy of it kept in the PC's memory (a shadow) at
+    /// each sweep that finds it written ([`diff_runs`]). What shaders wrote
+    /// in the mirror stays wherever the CPU did not write.
+    Diff,
+}
+
+/// The coherent set's [`Mode`] (read once).
+fn coherent_mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        mode_by(std::env::var("VICTORY_POOL_COHERENT_DIFF").ok().as_deref(), std::env::var("VICTORY_POOL_COHERENT_BACK").ok().as_deref())
+    })
+}
+
+/// [`coherent_mode`] for the values of `VICTORY_POOL_COHERENT_DIFF` and
+/// `VICTORY_POOL_COHERENT_BACK`: the compare wins.
+fn mode_by(diff: Option<&str>, back: Option<&str>) -> Mode {
+    if diff == Some("1") {
+        Mode::Diff
+    } else if back == Some("0") {
+        Mode::SendOnly
+    } else {
+        Mode::Back
+    }
+}
+
+/// Whether the coherent set copies back what shaders write in it (its
+/// [`Mode::Back`]: `crate::host`'s `arena_uploads::pool_back`).
+pub(crate) fn coherent_copies_back() -> bool {
+    coherent_on() && coherent_mode() == Mode::Back
+}
+
+/// `VICTORY_POOL_COHERENT_NARROW=1` (off by default): a block joins only once
+/// the title's CPU is seen changing a dword shaders were declared to write
+/// (the real conflict), not at its first write beside such bytes. Its first
+/// write keeps a copy of it (a candidate, in the PC's memory, as many bytes
+/// as the set's cap); a later one compares ([`diff_runs`]).
+fn narrow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COHERENT_NARROW").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_POOL_COHERENT_QUIET_S` (seconds; 0, never, by default): a block
+/// of the set the title's CPU has not written for that long leaves it, with
+/// its copy ([`Coherent::expire`]). As milliseconds.
+fn quiet_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| quiet_ms_by(std::env::var("VICTORY_POOL_COHERENT_QUIET_S").ok().as_deref()))
+}
+
+/// [`quiet_ms`] for a value of `VICTORY_POOL_COHERENT_QUIET_S`.
+fn quiet_ms_by(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000)
+}
+
+/// Milliseconds since the first ask (the set's clock).
+fn coherent_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 /// The coherent set ([`coherent_on`]): its ranges (title address, end),
 /// each in one of three maps, apart and not touching within each.
 struct Coherent {
@@ -1850,10 +1926,20 @@ struct Coherent {
     bytes: usize,
     /// The cap was reached and said.
     full_said: bool,
+    /// [`Mode::Diff`]: title memory over each synced block as last compared,
+    /// by the block's address (a dword each).
+    shadows: BTreeMap<usize, Box<[u32]>>,
+    /// [`narrow_on`]: blocks not in the set, as the title's CPU last left
+    /// them, by address; and their bytes.
+    candidates: BTreeMap<usize, Box<[u32]>>,
+    candidate_bytes: usize,
+    /// [`quiet_ms`]: the set's blocks (address: end, when the title's CPU
+    /// last wrote them), and when they were last looked over.
+    last: BTreeMap<usize, (usize, u64)>,
+    expired_at: u64,
 }
 
-static COHERENT: Mutex<Coherent> =
-    Mutex::new(Coherent { synced: BTreeMap::new(), joining: BTreeMap::new(), pulling: Vec::new(), bytes: 0, full_said: false });
+static COHERENT: Mutex<Coherent> = Mutex::new(Coherent::new());
 
 /// What the joins of one sweep did ([`Coherent::join`]).
 #[derive(Debug, Default, PartialEq)]
@@ -1867,6 +1953,45 @@ struct Joined {
 }
 
 impl Coherent {
+    const fn new() -> Coherent {
+        Coherent {
+            synced: BTreeMap::new(),
+            joining: BTreeMap::new(),
+            pulling: Vec::new(),
+            bytes: 0,
+            full_said: false,
+            shadows: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+            candidate_bytes: 0,
+            last: BTreeMap::new(),
+            expired_at: 0,
+        }
+    }
+
+    /// Whether all of `[a, b)` is synced.
+    fn synced_whole(&self, a: usize, b: usize) -> bool {
+        inside(&self.synced, a, b).iter().map(|(x, y)| y - x).sum::<usize>() == b - a
+    }
+
+    /// The blocks of the set written last before `now - quiet` (ms) leave it,
+    /// with their copies; only synced ones (a joining or pulling block waits
+    /// for its pull). The bytes that left.
+    fn expire(&mut self, now: u64, quiet: u64) -> usize {
+        let old: Vec<(usize, usize)> = self.last.iter().filter(|(_, (_, at))| now.saturating_sub(*at) >= quiet).map(|(&a, &(b, _))| (a, b)).collect();
+        let mut gone = 0;
+        for (a, b) in old {
+            self.last.remove(&a);
+            if !self.synced_whole(a, b) {
+                continue;
+            }
+            remove(&mut self.synced, a, b);
+            self.shadows.remove(&a);
+            self.bytes -= b - a;
+            gone += b - a;
+        }
+        gone
+    }
+
     /// The parts of `[a, b)` in none of the set's ranges, in order.
     fn not_held(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut parts = outside(&self.synced, a, b);
@@ -1968,6 +2093,74 @@ fn inside(set: &BTreeMap<usize, usize>, at: usize, end: usize) -> Vec<(usize, us
     out
 }
 
+/// Takes `[a, b)` out of the ranges of `set` (a range over its edges cut).
+fn remove(set: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
+    if a >= b {
+        return;
+    }
+    let over: Vec<(usize, usize)> = set.range(..b).rev().take_while(|&(_, &e)| e > a).map(|(&x, &y)| (x, y)).collect();
+    for (x, y) in over {
+        set.remove(&x);
+        if x < a {
+            set.insert(x, a);
+        }
+        if y > b {
+            set.insert(b, y);
+        }
+    }
+}
+
+/// The dwords that differ between `old` and `new` (the shorter's length),
+/// as runs of dword indices (from, to). Compared 64 dwords at a time first:
+/// most of a block written is the same as before.
+fn diff_runs(old: &[u32], new: &[u32]) -> Vec<(usize, usize)> {
+    const CHUNK: usize = 64;
+    let n = old.len().min(new.len());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let end = (at + CHUNK).min(n);
+        if old[at..end] != new[at..end] {
+            for i in at..end {
+                if old[i] != new[i] {
+                    match out.last_mut() {
+                        Some(last) if last.1 == i => last.1 = i + 1,
+                        _ => out.push((i, i + 1)),
+                    }
+                }
+            }
+        }
+        at = end;
+    }
+    out
+}
+
+/// The most bytes between two runs of changed dwords that a send carries
+/// too, so that one copy takes both ([`coalesce`]).
+const DIFF_GAP: usize = 256;
+
+/// Byte ranges `runs` (sorted, apart) joined where the gap between two is at
+/// most `gap` bytes and no shader was declared to write in it (`gpu`): there
+/// title memory is the mirror's, and sending it again changes nothing.
+fn coalesce(runs: &[(usize, usize)], gap: usize, gpu: &BTreeMap<usize, usize>) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(a, b) in runs {
+        match out.last_mut() {
+            Some(last) if a - last.1 <= gap && !meets(gpu, last.1, a) => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Title memory `[a, b)` of the pool read now, a dword each (as the sends
+/// read it: pages the arena does not show read as zeros).
+fn read_title(a: usize, b: usize) -> Box<[u32]> {
+    let mut words = vec![0u32; (b - a) / 4].into_boxed_slice();
+    crate::host::copy_mapped(words.as_mut_ptr().cast(), a as *const u8, words.len() * 4, false);
+    words
+}
+
 /// The title's CPU wrote `[at, end)` of the pool: the parts to send, and of
 /// their bytes those [`GPU_WRITTEN`] would have left out (the bytes the set
 /// brings). In synced ranges around what flights in the air write
@@ -1991,14 +2184,23 @@ fn cpu_sends(gpu: &BTreeMap<usize, usize>, in_air: &BTreeMap<usize, usize>, sync
 
 /// [`mark_cpu`] with the coherent set (`co`, its lock held): the title's
 /// CPU wrote `[at, at + len)` of the pool.
+///
+/// With [`Mode::Diff`] the set's blocks are sent by the sweep's compare
+/// ([`coherent_sweep`]): here they are left to it (sent around [`GPU_WRITTEN`]
+/// as outside the set; the write watch finds the block written too).
 fn mark_cpu_in(co: &Coherent, made: &Made, at: usize, len: usize) {
-    let air = IN_AIR.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = coherent_mode();
+    let none = BTreeMap::new();
+    let synced = if mode == Mode::Diff { &none } else { &co.synced };
+    let air = if mode == Mode::Back { &IN_AIR } else { &DECLARED_AIR }.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let (send, brought) = cpu_sends(&gpu, &air, &co.synced, at, at + len);
+    let (send, brought) = cpu_sends(&gpu, &air, synced, at, at + len);
     // A synced range is never sent where a flight in the air writes it.
-    debug_assert!(send.iter().all(|&(a, b)| !meets(&air, a, b) || !meets(&co.synced, a, b)));
+    debug_assert!(send.iter().all(|&(a, b)| !meets(&air, a, b) || !meets(synced, a, b)));
     drop((gpu, air));
     COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
+    let in_set: usize = send.iter().flat_map(|&(a, b)| inside(synced, a, b)).map(|(a, b)| b - a).sum();
+    COH[COH_SENT].fetch_add(in_set as u64, Relaxed);
     for (from, to) in send {
         mark(made, from, to - from);
     }
@@ -2008,7 +2210,7 @@ fn mark_cpu_in(co: &Coherent, made: &Made, at: usize, len: usize) {
 /// bytes, bytes refused past the cap, bytes of CPU writes sent that would
 /// have been left out (H2), bytes of declared shader writes copied back in
 /// the set, bytes pulled, bytes the pulls put into title memory, pulls.
-static COH: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static COH: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 const COH_JOINS: usize = 0;
 const COH_JOINED: usize = 1;
 const COH_REFUSED: usize = 2;
@@ -2026,6 +2228,19 @@ const COH_AIR_JOINS: usize = 8;
 const COH_WAIT_US: usize = 9;
 const COH_WAIT_GAVE_UP: usize = 10;
 const COH_LAND_US: usize = 11;
+
+/// Bytes of the title's CPU writes in the set marked to be sent (whole
+/// blocks around flights in the air, or [`Mode::Diff`]'s changed dwords and
+/// the gaps carried with them); the microseconds the compares took, the
+/// bytes they read out of title memory, the ranges they sent; bytes of
+/// blocks that left the set quiet ([`quiet_ms`]); blocks that joined on a
+/// conflict seen ([`narrow_on`]).
+const COH_SENT: usize = 12;
+const COH_DIFF_US: usize = 13;
+const COH_DIFF_READ: usize = 14;
+const COH_DIFF_RUNS: usize = 15;
+const COH_EXPIRED: usize = 16;
+const COH_CONFLICTS: usize = 17;
 
 /// `VICTORY_POOL_COHERENT_PULL=1` (off by default): a range that joins is
 /// pulled out of the mirror and merged into title memory before it is synced
@@ -2055,6 +2270,22 @@ fn join_wait_on() -> bool {
 /// `arena_uploads::pool_back`, dropped at landing ([`land_backs`]).
 static DECLARED: Mutex<Vec<(u64, BTreeMap<usize, usize>)>> = Mutex::new(Vec::new());
 
+/// [`DECLARED`]'s ranges merged: what flights in the air were declared to
+/// write, the set's sends left out around them without the copy-back
+/// ([`Mode::SendOnly`], [`Mode::Diff`]'s joins), as [`IN_AIR`] with it.
+static DECLARED_AIR: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// [`DECLARED_AIR`] made again from `declared`.
+fn rebuild_declared_air(declared: &[(u64, BTreeMap<usize, usize>)]) {
+    let mut set = BTreeMap::new();
+    for (_, ranges) in declared {
+        for (&a, &b) in ranges {
+            insert(&mut set, a, b);
+        }
+    }
+    *DECLARED_AIR.lock().unwrap_or_else(|e| e.into_inner()) = set;
+}
+
 /// The highest submission landed, and its condition ([`join_wait`]).
 static LANDED: Mutex<u64> = Mutex::new(0);
 static LANDED_CV: std::sync::Condvar = std::sync::Condvar::new();
@@ -2075,6 +2306,9 @@ pub(crate) fn coherent_declared(number: u64, ranges: &[(usize, usize)]) {
         d.remove(0);
     }
     d.push((number, set));
+    if coherent_mode() != Mode::Back {
+        rebuild_declared_air(&d);
+    }
 }
 
 /// The newest submission in the air declared to write over `[a, b)`, if any.
@@ -2085,7 +2319,13 @@ fn in_air_over(declared: &[(u64, BTreeMap<usize, usize>)], a: usize, b: usize) -
 /// The flights up to `upto` landed: [`DECLARED`] forgets them, and a
 /// [`join_wait`] waiting for them goes on.
 fn coherent_landed(upto: u64) {
-    DECLARED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(n, _)| *n > upto);
+    {
+        let mut d = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+        d.retain(|(n, _)| *n > upto);
+        if coherent_mode() != Mode::Back {
+            rebuild_declared_air(&d);
+        }
+    }
     let mut landed = LANDED.lock().unwrap_or_else(|e| e.into_inner());
     *landed = (*landed).max(upto);
     LANDED_CV.notify_all();
@@ -2126,17 +2366,155 @@ fn coherent_sweep(made: &Made, blocks: &[(usize, usize)]) {
             join_wait(number);
         }
     }
+    let mode = coherent_mode();
+    let (narrow, quiet, now) = (narrow_on(), quiet_ms(), coherent_ms());
     let mut co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
+    let started = std::time::Instant::now();
+    let mut read = 0usize;
+    // Blocks sent here (by their compare), not by `mark_cpu_in`, with the
+    // byte runs to send; and joins sent whole ([`Mode::Diff`]).
+    let mut diffed: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut whole: Vec<(usize, usize)> = Vec::new();
+    // [`narrow_on`]: the blocks seen in conflict, their copy now and runs.
+    let mut fresh: BTreeMap<usize, (Box<[u32]>, Vec<(usize, usize)>)> = BTreeMap::new();
+    let mut joinable: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
+    for &(a, b) in blocks {
+        if co.synced_whole(a, b) {
+            if quiet > 0 {
+                co.last.insert(a, (b, now));
+            }
+            if mode == Mode::Diff {
+                let cur = read_title(a, b);
+                read += cur.len() * 4;
+                match co.shadows.get_mut(&a) {
+                    Some(old) => {
+                        let runs = diff_runs(old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
+                        *old = cur;
+                        diffed.push((a, runs));
+                    }
+                    // (None: not met; kept from now on, sent as outside the set.)
+                    None => {
+                        co.shadows.insert(a, cur);
+                    }
+                }
+            }
+            continue;
+        }
+        if !narrow {
+            joinable.push((a, b));
+            continue;
+        }
+        // Narrow: only a block over shader writes no state of the set holds,
+        // and only once its CPU writes are seen to change such a dword.
+        if co.not_held(a, b).is_empty() || !meets(&GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), a, b) {
+            continue;
+        }
+        let cur = read_title(a, b);
+        read += cur.len() * 4;
+        match co.candidates.remove(&a) {
+            Some(old) => {
+                co.candidate_bytes -= old.len() * 4;
+                let runs: Vec<(usize, usize)> = diff_runs(&old, &cur).into_iter().map(|(x, y)| (a + x * 4, a + y * 4)).collect();
+                let conflict = {
+                    let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                    runs.iter().any(|&(x, y)| meets(&gpu, x, y))
+                };
+                if conflict {
+                    COH[COH_CONFLICTS].fetch_add(1, Relaxed);
+                    joinable.push((a, b));
+                    fresh.insert(a, (cur, runs));
+                } else {
+                    co.candidate_bytes += cur.len() * 4;
+                    co.candidates.insert(a, cur);
+                }
+            }
+            None => {
+                if co.candidate_bytes + cur.len() * 4 <= coherent_most() {
+                    co.candidate_bytes += cur.len() * 4;
+                    co.candidates.insert(a, cur);
+                }
+            }
+        }
+    }
     let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    let joined = co.join(&gpu, blocks, coherent_most(), !pull_mode());
+    // (Pulls only with the copy-back: they land through it.)
+    let joined = co.join(&gpu, &joinable, coherent_most(), mode != Mode::Back || !pull_mode());
     drop(gpu);
     if !joined.ranges.is_empty() {
         let declared = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
         let air = joined.ranges.iter().filter(|&&(a, b)| in_air_over(&declared, a, b).is_some()).count();
         COH[COH_AIR_JOINS].fetch_add(air as u64, Relaxed);
     }
+    for &(x, y) in &joined.ranges {
+        if quiet > 0 {
+            co.last.insert(x, (y, now));
+        }
+        if mode != Mode::Diff {
+            continue;
+        }
+        match fresh.remove(&x) {
+            // Seen in conflict: the dwords changed since its candidate's copy.
+            Some((cur, runs)) => {
+                co.shadows.insert(x, cur);
+                diffed.push((x, runs));
+            }
+            // A plain join: sent whole once (around flights in the air), as
+            // the set's joins always were, and compared from now on.
+            None => {
+                let cur = read_title(x, y);
+                read += cur.len() * 4;
+                co.shadows.insert(x, cur);
+                whole.push((x, y));
+            }
+        }
+    }
+    // Seen in conflict but refused past the cap: candidates again.
+    for (x, (cur, _)) in fresh {
+        if co.candidate_bytes + cur.len() * 4 <= coherent_most() {
+            co.candidate_bytes += cur.len() * 4;
+            co.candidates.insert(x, cur);
+        }
+    }
+    let sent_here: std::collections::BTreeSet<usize> = diffed.iter().map(|d| d.0).chain(whole.iter().map(|w| w.0)).collect();
+    if !diffed.is_empty() || !whole.is_empty() {
+        let (mut sent, mut brought, mut count) = (0usize, 0usize, 0usize);
+        let mut send: Vec<(usize, usize)> = Vec::new();
+        {
+            let gpu = GPU_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, runs) in &diffed {
+                brought += runs.iter().flat_map(|&(a, b)| inside(&gpu, a, b)).map(|(a, b)| b - a).sum::<usize>();
+                send.extend(coalesce(runs, DIFF_GAP, &gpu));
+            }
+            let air = DECLARED_AIR.lock().unwrap_or_else(|e| e.into_inner());
+            for &(x, y) in &whole {
+                for (a, b) in outside(&air, x, y) {
+                    brought += inside(&gpu, a, b).iter().map(|(s, e)| e - s).sum::<usize>();
+                    send.push((a, b));
+                }
+            }
+        }
+        for (a, b) in send {
+            sent += b - a;
+            count += 1;
+            mark(made, a, b - a);
+        }
+        COH[COH_SENT].fetch_add(sent as u64, Relaxed);
+        COH[COH_BROUGHT].fetch_add(brought as u64, Relaxed);
+        COH[COH_DIFF_RUNS].fetch_add(count as u64, Relaxed);
+    }
     for &(from, to) in blocks {
-        mark_cpu_in(&co, made, from, to - from);
+        if !sent_here.contains(&from) {
+            mark_cpu_in(&co, made, from, to - from);
+        }
+    }
+    if quiet > 0 && now.saturating_sub(co.expired_at) >= 1000 {
+        co.expired_at = now;
+        let gone = co.expire(now, quiet);
+        COH[COH_EXPIRED].fetch_add(gone as u64, Relaxed);
+    }
+    if read > 0 {
+        COH[COH_DIFF_READ].fetch_add(read as u64, Relaxed);
+        COH[COH_DIFF_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     }
     COH[COH_JOINS].fetch_add(joined.blocks, Relaxed);
     COH[COH_JOINED].fetch_add(joined.bytes, Relaxed);
@@ -2364,23 +2742,36 @@ fn coherent_line(frames: f64) {
         return;
     }
     let per = |n: u64| n as f64 / frames;
-    let [joins, joined, refused, brought, back, pulled, merged, pulls, air_joins, wait_us, gave_up, land_us] = std::array::from_fn(|i| COH[i].swap(0, Relaxed));
+    let [joins, joined, refused, brought, back, pulled, merged, pulls, air_joins, wait_us, gave_up, land_us, sent, diff_us, diff_read, diff_runs, expired, conflicts] =
+        std::array::from_fn(|i| COH[i].swap(0, Relaxed));
     let co = COHERENT.lock().unwrap_or_else(|e| e.into_inner());
     let mb = |set: &BTreeMap<usize, usize>| set.iter().map(|(a, b)| b - a).sum::<usize>() as f64 / f64::from(1 << 20);
     let (synced, joining, pulling) = (mb(&co.synced), mb(&co.joining), co.pulling.iter().map(|(a, b)| b - a).sum::<usize>() as f64 / f64::from(1 << 20));
     let ranges = co.synced.len() + co.joining.len() + co.pulling.len();
+    let shadow_mb = co.shadows.values().map(|s| s.len() * 4).sum::<usize>() as f64 / f64::from(1 << 20);
+    let candidate_mb = co.candidate_bytes as f64 / f64::from(1 << 20);
     drop(co);
+    let mode = match coherent_mode() {
+        Mode::Back => "copy-back (VICTORY_POOL_COHERENT_BACK=1)",
+        Mode::SendOnly => "send only (VICTORY_POOL_COHERENT_BACK=0)",
+        Mode::Diff => "changed dwords (VICTORY_POOL_COHERENT_DIFF=1)",
+    };
     tracing::info!(
-        "pool coherent set (VICTORY_POOL_COHERENT): {:.1} MB in {ranges} ranges ({synced:.1} synced, {joining:.1} joining, {pulling:.1} pulling; at most {} MB); \
-         a frame: {:.2} blocks joined ({:.3} MB), {:.3} MB refused past the cap; {:.3} MB of the title's CPU writes sent that were left out before; \
-         {:.2} MB of declared shader writes copied back in it, {:.2} ms landing (pull and copy-back, before the title's fence); {:.2} pulls ({:.3} MB), {:.4} MB put into title memory by them; \
-         since the last line: {air_joins} joins over ranges flights in the air were declared to write (their writes there do not land), {:.1} ms waited for them, {gave_up} waits gave up (VICTORY_POOL_COHERENT_JOIN_WAIT)",
+        "pool coherent set (VICTORY_POOL_COHERENT): mode {mode}, narrow {}, quiet {} s; {:.1} MB in {ranges} ranges ({synced:.1} synced, {joining:.1} joining, {pulling:.1} pulling; at most {} MB);          {shadow_mb:.1} MB of copies of its blocks and {candidate_mb:.1} MB of candidates' in the PC's memory;          a frame: {:.2} blocks joined ({:.3} MB, {:.2} on a conflict seen), {:.3} MB refused past the cap, {:.3} MB left quiet;          {:.3} MB of the title's CPU writes in it sent ({:.3} MB of them over declared shader writes, left out before; {:.1} ranges sent by compare), {:.2} ms comparing ({:.2} MB read);          {:.2} MB of declared shader writes copied back in it, {:.2} ms landing (pull and copy-back, before the title's fence); {:.2} pulls ({:.3} MB), {:.4} MB put into title memory by them;          since the last line: {air_joins} joins over ranges flights in the air were declared to write (their writes there do not land), {:.1} ms waited for them, {gave_up} waits gave up (VICTORY_POOL_COHERENT_JOIN_WAIT)",
+        narrow_on(),
+        quiet_ms() / 1000,
         synced + joining + pulling,
         coherent_most() >> 20,
         per(joins),
         per(joined) / 1e6,
+        per(conflicts),
         per(refused) / 1e6,
+        per(expired) / 1e6,
+        per(sent) / 1e6,
         per(brought) / 1e6,
+        per(diff_runs),
+        per(diff_us) / 1e3,
+        per(diff_read) / 1e6,
         per(back) / 1e6,
         per(land_us) / 1e3,
         per(pulls),
@@ -2969,7 +3360,7 @@ mod tests {
     }
 
     fn coherent() -> Coherent {
-        Coherent { synced: BTreeMap::new(), joining: BTreeMap::new(), pulling: Vec::new(), bytes: 0, full_said: false }
+        Coherent::new()
     }
 
     fn set_of(r: &[(usize, usize)]) -> BTreeMap<usize, usize> {
@@ -3114,6 +3505,106 @@ mod tests {
         assert_eq!(in_air_over(&declared, 0, 10), Some(7));
         assert_eq!(in_air_over(&declared, 200, 300), None);
         assert_eq!(in_air_over(&[], 0, usize::MAX), None);
+    }
+
+    #[test]
+    fn the_coherent_sets_mode_is_read_from_its_switches() {
+        assert_eq!(mode_by(None, None), Mode::Back);
+        assert_eq!(mode_by(None, Some("1")), Mode::Back);
+        assert_eq!(mode_by(None, Some("0")), Mode::SendOnly);
+        assert_eq!(mode_by(Some("1"), None), Mode::Diff);
+        assert_eq!(mode_by(Some("1"), Some("1")), Mode::Diff, "the compare never copies back");
+        assert_eq!(mode_by(Some("0"), Some("0")), Mode::SendOnly);
+        assert_eq!(quiet_ms_by(None), 0);
+        assert_eq!(quiet_ms_by(Some(" 30 ")), 30_000);
+        assert_eq!(quiet_ms_by(Some("soon")), 0);
+    }
+
+    #[test]
+    fn a_range_is_taken_out_of_a_set_cutting_its_neighbours() {
+        let mut set = set_of(&[(0, 100), (200, 300), (400, 500)]);
+        remove(&mut set, 50, 250);
+        assert_eq!(list_of(&set), [(0, 50), (250, 300), (400, 500)]);
+        remove(&mut set, 420, 480);
+        assert_eq!(list_of(&set), [(0, 50), (250, 300), (400, 420), (480, 500)]);
+        remove(&mut set, 0, 1000);
+        assert!(set.is_empty());
+        let mut set = set_of(&[(10, 20)]);
+        remove(&mut set, 20, 30);
+        remove(&mut set, 0, 10);
+        assert_eq!(list_of(&set), [(10, 20)], "touching is not meeting");
+    }
+
+    /// The compare finds every dword changed, in runs, across its chunks.
+    #[test]
+    fn the_compare_finds_the_changed_dwords_in_runs() {
+        let old: Vec<u32> = (0..300).collect();
+        let mut new = old.clone();
+        assert!(diff_runs(&old, &new).is_empty());
+        for i in [0usize, 1, 2, 63, 64, 65, 200, 299] {
+            new[i] ^= 0xffff_ffff;
+        }
+        assert_eq!(diff_runs(&old, &new), [(0, 3), (63, 66), (200, 201), (299, 300)]);
+        // Against a brute force over random changes.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200 {
+            let mut new = old.clone();
+            for _ in 0..(seed % 20) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                new[(seed % 300) as usize] = 7777;
+            }
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let runs = diff_runs(&old, &new);
+            let mut changed = vec![false; 300];
+            for (a, b) in &runs {
+                assert!(a < b);
+                changed[*a..*b].iter_mut().for_each(|c| *c = true);
+            }
+            for i in 0..300 {
+                assert_eq!(changed[i], old[i] != new[i], "dword {i}");
+            }
+            assert!(runs.windows(2).all(|w| w[0].1 < w[1].0), "apart and not touching");
+        }
+    }
+
+    /// Runs join over small gaps only where no shader writes: a send never
+    /// carries title memory's old bytes over what shaders wrote.
+    #[test]
+    fn changed_runs_join_only_over_gaps_shaders_do_not_write() {
+        let gpu = set_of(&[(1000, 1100)]);
+        let runs = [(0, 4), (100, 104), (500, 508), (990, 996), (1104, 1108), (2000, 2004)];
+        assert_eq!(coalesce(&runs, 256, &gpu), [(0, 104), (500, 508), (990, 996), (1104, 1108), (2000, 2004)]);
+        assert_eq!(coalesce(&runs, 0, &gpu), runs);
+        assert_eq!(coalesce(&runs, 4096, &BTreeMap::new()), [(0, 2004)]);
+        assert!(coalesce(&[], 256, &gpu).is_empty());
+    }
+
+    /// Quiet blocks leave the set with their copies; written ones and those
+    /// not synced (waiting for a pull) stay.
+    #[test]
+    fn quiet_blocks_leave_the_set() {
+        const B: usize = 64 << 10;
+        let mut co = coherent();
+        for k in 0..3 {
+            insert(&mut co.synced, k * B, (k + 1) * B);
+            co.shadows.insert(k * B, vec![0u32; B / 4].into_boxed_slice());
+        }
+        insert(&mut co.joining, 10 * B, 11 * B);
+        co.bytes = 4 * B;
+        co.last.insert(0, (B, 1000));
+        co.last.insert(B, (2 * B, 9000));
+        co.last.insert(2 * B, (3 * B, 2000));
+        co.last.insert(10 * B, (11 * B, 0));
+        assert_eq!(co.expire(10_000, 5000), 2 * B);
+        assert_eq!(list_of(&co.synced), [(B, 2 * B)]);
+        assert_eq!(co.shadows.keys().copied().collect::<Vec<_>>(), [B]);
+        assert_eq!(list_of(&co.joining), [(10 * B, 11 * B)], "a joining block waits for its pull");
+        assert_eq!(co.bytes, 2 * B);
+        assert_eq!(co.last.keys().copied().collect::<Vec<_>>(), [B]);
+        // Gone, it can join again.
+        assert_eq!(co.not_held(0, B), [(0, B)]);
     }
 
     #[test]

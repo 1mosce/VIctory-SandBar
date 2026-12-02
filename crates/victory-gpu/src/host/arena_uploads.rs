@@ -201,7 +201,7 @@ fn record(host: &Host, copies: &[Copy]) -> Option<ID3D12CommandList> {
 /// `crate::arena::mirror`'s `coherent_on`) only the set's part of the ranges
 /// is copied back, and a pull of ranges joining it (`pull_due`) is copied
 /// out after the lists too: then the list before may be `None` and the one
-/// after not.
+/// after not. In its modes without the copy-back, neither.
 pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> (Option<ID3D12CommandList>, Option<ID3D12CommandList>) {
     use crate::arena::mirror;
     if !mirror::pool_on() {
@@ -229,6 +229,12 @@ pub(super) fn pool_back(host: &Host, runs: &[&HostList], number: u64) -> (Option
     let mut pull = None;
     if coherent {
         mirror::coherent_declared(number, &ranges);
+        // (`VICTORY_POOL_COHERENT_BACK=0` or `_DIFF=1`: nothing copied back,
+        // no scratch on the card; only what flights in the air declare is
+        // kept, for the set's sends.)
+        if !mirror::coherent_copies_back() {
+            return (None, None);
+        }
         ranges = mirror::coherent_clip(ranges);
         pull = mirror::pull_due().and_then(|plan| match pull_buffer(host) {
             Some(data) => Some((plan, data)),
