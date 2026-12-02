@@ -772,6 +772,18 @@ pub(crate) fn memory() -> [u64; 2] {
     [textures >> 20, staging >> 20]
 }
 
+/// For the memory line: blocks of buffers cut by [`cpu_buffer`] (shared, upload), each as
+/// the blocks' MiB and the MiB free in them. A block goes back to Windows only when empty
+/// whole, so free bytes here are the PC's memory held for nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn buffer_blocks() -> [[u64; 2]; 2] {
+    [&SHARED, &UPLOADS].map(|pool| {
+        let pool = lock(pool);
+        let bytes = pool.blocks.iter().flatten().map(|block| block.size).sum::<u64>();
+        [bytes >> 20, pool.census().free >> 20]
+    })
+}
+
 /// Whether the texture blocks are counted in the log every five seconds
 /// (`VICTORY_POOL_STATS=1`; off by default): how full the blocks are, how
 /// their free bytes lie, the textures by the size of their pieces, and what

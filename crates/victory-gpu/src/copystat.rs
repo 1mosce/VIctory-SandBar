@@ -1218,6 +1218,10 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [[shared, shared_free], [uploads, uploads_free]] = crate::pool::buffer_blocks();
+        tracing::info!(
+            "memory in blocks of buffers (VICTORY_BUFFER_POOL=0 turns them off): shared {shared} MB, {shared_free} MB of it free; upload {uploads} MB, {uploads_free} MB of it free"
+        );
         let [q0, q1, q2, q3] = crate::pool::texture_fullness();
         tracing::info!(
             "texture blocks by how full they are (VICTORY_POOL_FULLEST=0: pieces from the first block with room): \
