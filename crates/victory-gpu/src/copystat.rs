@@ -1292,6 +1292,16 @@ fn log_memory() {
         mb(stagings[1]),
         mb(windows[2]),
     );
+    let [again, again_bytes, sticky] = crate::shadow::windows_again();
+    tracing::info!(
+        "windows made again within 30 s of being let go, since the start: {again} {:.0} MB; sticky ones now {sticky} (VICTORY_WINDOW_STICKY_S keeps them longer)",
+        mb(again_bytes)
+    );
+    let [aliased, aliased_bytes] = crate::shadow::windows_aliased();
+    tracing::info!(
+        "asks that took a window there was under their own key (VICTORY_WINDOW_ALIAS), since the start: {aliased}, {:.0} MB of windows not made",
+        mb(aliased_bytes)
+    );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \

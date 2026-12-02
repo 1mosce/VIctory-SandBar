@@ -5566,6 +5566,86 @@ mod stale_tests {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Windows made again within [`GHOST_MS`] of being let go, since the start, and their bytes.
+static MADE_AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// How long a let-go window's key is remembered ([`Ghosts`]).
+const GHOST_MS: u64 = 30_000;
+
+/// `VICTORY_WINDOW_STICKY_S=N` (off by default): a window that was made again within
+/// [`GHOST_MS`] of being let go is let go only after N seconds nothing asked for it, not
+/// the idle time [`let_go_idle`] gives others (2 s with under 2 GiB of the PC's memory
+/// free). With that 2 s, ~100 windows a second were let go and made (and copied) anew
+/// (RTX 4070 Laptop, Series S, 2026-12-02), and their pieces left the shared buffer blocks
+/// ~1 GB of holes no block could be let go for. Windows asked for once go as before.
+fn sticky_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_STICKY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1000
+    })
+}
+
+/// The keys (start, bytes) of windows let go lately, and of those made again soon after:
+/// a ghost list as caches keep (ARC, Megiddo and Modha, FAST '03), keys only, no memory.
+#[derive(Default)]
+struct Ghosts {
+    gone: std::collections::HashMap<(u64, u64), u64>,
+    sticky: std::collections::HashSet<(u64, u64)>,
+}
+
+impl Ghosts {
+    /// Most sticky keys kept; past that the set starts again.
+    const MOST: usize = 1 << 16;
+
+    /// `keys` were let go at `now`; keys older than [`GHOST_MS`] are forgotten.
+    fn let_go(&mut self, keys: impl Iterator<Item = (u64, u64)>, now: u64) {
+        self.gone.retain(|_, at| now.saturating_sub(*at) < GHOST_MS);
+        self.gone.extend(keys.map(|key| (key, now)));
+    }
+
+    /// A window of `key` was made at `now`: whether it was let go within [`GHOST_MS`]
+    /// (it is sticky from then on).
+    fn made(&mut self, key: (u64, u64), now: u64) -> bool {
+        let again = self.gone.remove(&key).is_some_and(|at| now.saturating_sub(at) < GHOST_MS);
+        if again {
+            if self.sticky.len() >= Self::MOST {
+                self.sticky.clear();
+            }
+            self.sticky.insert(key);
+        }
+        again
+    }
+
+    /// The idle time after which the window of `key` is let go: `base`, or `sticky` for a
+    /// sticky key when longer (`sticky` 0: off).
+    fn idle_ms(&self, key: (u64, u64), base: u64, sticky: u64) -> u64 {
+        if sticky > 0 && self.sticky.contains(&key) { base.max(sticky) } else { base }
+    }
+}
+
+/// Taken under [`LOOSE`]'s lock, never the other way round.
+static GHOSTS: std::sync::LazyLock<Mutex<Ghosts>> = std::sync::LazyLock::new(Mutex::default);
+
+/// Whether [`GHOSTS`] is kept: for sticky windows, or for the memory line's count of windows
+/// made again (diagnostics builds). Off, nothing is noted.
+fn ghosts_on() -> bool {
+    sticky_ms() > 0 || cfg!(feature = "diagnostics")
+}
+
+/// For the memory line: windows made again within [`GHOST_MS`] of being let go since the
+/// start and their bytes, and the sticky keys now ([`sticky_ms`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn windows_again() -> [u64; 3] {
+    let sticky = GHOSTS.lock().unwrap_or_else(|e| e.into_inner()).sticky.len() as u64;
+    [MADE_AGAIN[0].load(Ordering::Relaxed), MADE_AGAIN[1].load(Ordering::Relaxed), sticky]
+}
+
+/// For the memory line: [`ALIASED`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn windows_aliased() -> [u64; 2] {
+    [ALIASED[0].load(Ordering::Relaxed), ALIASED[1].load(Ordering::Relaxed)]
+}
+
 /// Asks of draws on the 4 MiB grid that took a longer window of their cell
 /// there was already instead of making the cell's own, since the start, and
 /// the bytes of the windows not made ([`find_any`]). Each would have been
@@ -5691,21 +5771,26 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-                    // Slots made before a window went to the card late
-                    // show its CPU's side ([`card_late_windows`]).
-                    && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let mut ghosts = ghosts_on().then(|| GHOSTS.lock().unwrap_or_else(|e| e.into_inner()));
+        let idle = idle_copies(&map, alias_on(), |key, s| {
+            let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+            let ms = ghosts.as_ref().map_or(ms, |g| g.idle_ms(*key, ms, sticky_ms()));
+            crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+                // Slots made before a window went to the card late
+                // show its CPU's side ([`card_late_windows`]).
+                && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
+        });
+        if let Some(ghosts) = ghosts.as_mut()
+            && !idle.is_empty()
+        {
+            ghosts.let_go(idle.iter().copied(), crate::host::now_ms());
+        }
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
+    // (A copy under several keys was taken out once for each.)
+    let mut seen = std::collections::HashSet::new();
+    let gone: Vec<Arc<Shadow>> = gone.into_iter().filter(|s| seen.insert(Arc::as_ptr(s) as usize)).collect();
     card_late_windows();
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5721,6 +5806,47 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(shadow);
     }
 }
+
+/// The keys of the copies in `map` that only the table holds and that `idle` says may go.
+/// With `aliases` ([`alias_on`]) a copy may stand under several keys: the table alone holds
+/// it when every reference is one of its keys, and it goes only with all of them idle.
+fn idle_copies<T>(
+    map: &BTreeMap<(u64, u64), Arc<T>>,
+    aliases: bool,
+    idle: impl Fn(&(u64, u64), &Arc<T>) -> bool,
+) -> Vec<(u64, u64)> {
+    if !aliases {
+        return map.iter().filter(|(key, s)| Arc::strong_count(s) == 1 && idle(key, s)).map(|(key, _)| *key).collect();
+    }
+    let at = |s: &Arc<T>| Arc::as_ptr(s) as *const () as usize;
+    let mut keys = std::collections::HashMap::<usize, usize>::new();
+    for s in map.values() {
+        *keys.entry(at(s)).or_default() += 1;
+    }
+    let found: Vec<(u64, u64)> =
+        map.iter().filter(|(key, s)| Arc::strong_count(s) == keys[&at(s)] && idle(key, s)).map(|(key, _)| *key).collect();
+    let mut idle_keys = std::collections::HashMap::<usize, usize>::new();
+    for key in &found {
+        *idle_keys.entry(at(&map[key])).or_default() += 1;
+    }
+    found.into_iter().filter(|key| idle_keys[&at(&map[key])] == keys[&at(&map[key])]).collect()
+}
+
+/// `VICTORY_WINDOW_ALIAS=1` (off by default): an ask that names a window of its own on a
+/// grid finer than 4 MiB, where a window of its cell is there already and holds the whole
+/// range ([`holder`]), takes that window, and the table keeps it under the ask's key too.
+/// `find` still names a window by the ask alone, so the pass that brings a slot's copy up
+/// to date ([`crate::descriptor::host::buffer_copy`]) finds the one the slot was made on.
+/// On a 256 KiB grid the windows held 2.8-3.9 GB over 1.3-1.6 GB of title memory: the same
+/// bytes copied for every range asked (RTX 4070 Laptop, Series S, 2026-12-02).
+fn alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_ALIAS").is_some_and(|v| v == "1"))
+}
+
+/// Asks that took a window there was under their own key instead of making one
+/// ([`alias_on`]), since the start, and the bytes of the windows not made.
+static ALIASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Host copies alive and the bytes of title memory they copy (counters only:
 /// the always-on process memory: line, crate::procmem).
@@ -10074,11 +10200,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
         key
     };
+    if alias_on() && fine() && !unsized_ask {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        if let Some(shadow) = holder(there, address, end).and_then(|held| map.get(&held).cloned()) {
+            note(&shadow);
+            map.insert(key, shadow.clone());
+            ALIASED[0].fetch_add(1, Ordering::Relaxed);
+            ALIASED[1].fetch_add(key.1, Ordering::Relaxed);
+            return Some(shadow);
+        }
+    }
     let shadow = made_window(key.0, key.1)?;
     // Under the lock, with the handing out: see `let_go_idle`.
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     note(&shadow);
     map.insert(key, shadow.clone());
+    if ghosts_on() && GHOSTS.lock().unwrap_or_else(|e| e.into_inner()).made(key, crate::host::now_ms()) {
+        MADE_AGAIN[0].fetch_add(1, Ordering::Relaxed);
+        MADE_AGAIN[1].fetch_add(key.1, Ordering::Relaxed);
+    }
     Some(shadow)
 }
 
@@ -10974,7 +11115,7 @@ mod gpu_readonly_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        GROW_STEP, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in,
+        GHOST_MS, GROW_STEP, Ghosts, WINDOW, chained, cover, default_card_limits_mb, grid, grow_reach, grown_extent, holder, holding_in, idle_copies,
         longest_tail, named_window, overlap, reach_of, resolve_card_limits, tail_of, trim, unsized_window,
         window_of,
     };
@@ -11361,6 +11502,42 @@ mod window_tests {
         for bad in [0, 32, 100, 1000, 8192] {
             assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
         }
+    }
+
+    /// A window made again within 30 s of being let go is sticky and waits the longer idle
+    /// time; one made again later, or never let go, keeps the usual one; 0 turns it off.
+    #[test]
+    fn windows_that_come_back_soon_stay_longer() {
+        let (soon, late, fresh) = ((0, 1 << 18), (1 << 20, 1 << 18), (2 << 20, 1 << 18));
+        let mut g = Ghosts::default();
+        g.let_go([soon, late].into_iter(), 1_000);
+        assert!(g.made(soon, 1_000 + GHOST_MS - 1));
+        assert!(!g.made(late, 1_000 + GHOST_MS));
+        assert!(!g.made(fresh, 2_000));
+        assert_eq!(g.idle_ms(soon, 2_000, 30_000), 30_000);
+        assert_eq!(g.idle_ms(soon, 60_000, 30_000), 60_000);
+        assert_eq!(g.idle_ms(soon, 2_000, 0), 2_000);
+        assert_eq!(g.idle_ms(late, 2_000, 30_000), 2_000);
+        // Forgotten after 30 s: a later let-go of another key prunes it.
+        g.let_go([fresh].into_iter(), 1_000);
+        g.let_go([late].into_iter(), 1_000 + GHOST_MS);
+        assert!(!g.gone.contains_key(&fresh));
+    }
+
+    /// With aliases a copy under two keys goes only when the table alone holds it and both
+    /// keys are idle; without them a copy under two keys looks held and stays.
+    #[test]
+    fn a_copy_under_several_keys_goes_with_all_of_them() {
+        let (a, b, c) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+        let map: BTreeMap<(u64, u64), Arc<u32>> =
+            [((0, 1), a.clone()), ((0, 2), a.clone()), ((4, 1), b.clone()), ((8, 1), c.clone())].into();
+        // `c` stays held outside the table; only the table holds `a` and `b`.
+        drop((a, b));
+        let all = |_: &(u64, u64), _: &Arc<u32>| true;
+        assert_eq!(idle_copies(&map, true, all), [(0, 1), (0, 2), (4, 1)]);
+        assert_eq!(idle_copies(&map, true, |key: &(u64, u64), _: &Arc<u32>| *key != (0, 2)), [(4, 1)]);
+        assert_eq!(idle_copies(&map, false, all), [(4, 1)]);
+        drop(c);
     }
 
     /// A window holds its ask and is cut on the grid; on the default grid
