@@ -85,20 +85,34 @@ One PC: RTX 3080 10 GB with resizable BAR, Ryzen 9 7900X3D.
 
 | Profile | Before this work | Now |
 |---|---|---|
-| Series S, 1280x720, no DLSS | 21.7-22.7 fps, 1% low about 10 | **26.0 fps**, 1% low **14.7** |
+| Series S, 1280x720, no DLSS, standing still | 21.7-22.7 fps, 1% low about 10 | **28.9 fps** (0.2.0: 26.0) |
 | Series X, DLSS Performance to 2560x1440 | | about **21 fps** |
 
-It also uses about 700 MB less video memory. A frame takes as long as the
-slower of the CPU and the card; here the card is about 87% busy. Please report
+It also uses less memory: about 7.1 GB of video memory and 18.5 GB of RAM in
+that scene. A frame takes as long as the slower of the CPU and the card; here
+the card is about 84% busy. Please report
 your card and frame rate. Details: [docs/memory.md](docs/memory.md#measured-results).
 
 ## Known issues
 
-- Some faces load gray at times (likely video memory on a 10 GB card).
+- Some faces may still load gray at times (likely video memory on a 10 GB card).
+  Faces that stayed frozen in their rest pose (#8, #9, #11) move again since 0.3.0.
+- Smeared reflections, and indoor reflections that show only the sky for a moment
+  after the view changes, are being looked into.
 - Resizable BAR placement is new and tested on one card. If it fails, the game
   goes on without it and a message box says why: Ctrl+C copies the text, Yes
   opens the report form.
 - `victory.exe` is not signed, so Windows and some antivirus programs warn.
+  Windows Defender has flagged it for some players. That is a false positive
+  from what an emulation layer has to do: it loads another program's code into
+  its own process, patches a few of its instructions, hooks its imports and
+  memory writes, makes memory executable, and is linked with lower address
+  randomisation (`/HIGHENTROPYVA:NO`, so the card's memory can be mapped where
+  the game expects it). New, unsigned files from a small project also have no
+  reputation yet. Check the zip's SHA-256 against the release page, or build it
+  yourself from source (below); if Defender quarantines it, you can restore it
+  and add an exclusion for its folder, or report the false positive to Microsoft
+  at <https://www.microsoft.com/wdsi/filesubmission>.
 - No ray tracing by default; the first run of a new build stutters until
   shaders are built. More in
   [docs/troubleshooting.md](docs/troubleshooting.md#known-problems).
