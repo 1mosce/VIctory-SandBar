@@ -92,10 +92,10 @@ pipelines logged. The Proton log had no such error when checked about 90
 seconds in. The run ended with `title suspended; ending the title`.
 
 If you have to stay on the other Proton, a shader can be skipped, at the cost
-of whatever it draws or computes. Keep the two the launcher already leaves out:
+of whatever it draws or computes:
 
 ```sh
---set VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,<hash>
+--set VICTORY_LEAVE_OUT=<hash>
 ```
 
 This got past the first shader only to stop at the second.

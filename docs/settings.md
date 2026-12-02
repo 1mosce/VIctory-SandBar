@@ -181,7 +181,7 @@ some places unlit. They make up for what ray tracing would have provided.
 | **REFLECTION ESTIMATE** | ON, OFF | **ON** | Reflections show a stand-in for what they would reflect, instead of just the sky. It can produce odd colors: turn it off if reflections look wrong. | Very small. |
 | **FOG CAP** | 1, 1.5, 2, NONE | **1** | The brightest fog and haze may get. Lower keeps fog from glowing. NONE leaves fog as the game makes it. | None. |
 | **WATER LIGHT** | OFF, ON | **OFF** | ON lights the water by its depth. OFF makes the water darker and bluer. It is off by default because ON showed dark blocks underwater on some cards. | OFF is a little faster. |
-| **FACE RELOCATION AND HEAT HAZE** | LEFT OUT, RUN (SLOWER, SMEARS) | **LEFT OUT** | Two passes of the game: one adjusts faces, the other draws heat shimmer. They are skipped by default because they broke the picture (smears) on some cards. | LEFT OUT is faster. |
+| **DECAL DEFRAG AND HEAT HAZE** | RUN, HEAT HAZE LEFT OUT, BOTH LEFT OUT | **RUN** | Two passes of the game: one compacts the memory its decals live in, the other draws heat shimmer. Both were skipped before (one was slow, the other smeared behind characters); both are fixed and cost next to nothing now. | HEAT HAZE LEFT OUT if you see smearing around characters with DLSS or frame generation. |
 | **REPAINTED TEXTURES** | OFF, EVERY FRAME, EVERY 4 FRAMES | **OFF** | How often to look for textures the game redraws without saying so (screens, dynamic signs). More often shows changes sooner. | **Costs CPU time**: EVERY FRAME is the most expensive. OFF uses the normal checks. |
 
 ### MEMORY

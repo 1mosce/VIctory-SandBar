@@ -356,7 +356,7 @@ const ITEMS: &[Item] = &[
     // Left out by default on 32-lane hosts to avoid dark blocks underwater (#739);
     // "1" (ON) runs them for testing.
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_LEAVE_OUT", label: "FACE RELOCATION AND HEAT HAZE", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
+    Item { var: "VICTORY_LEAVE_OUT", label: "DECAL DEFRAG AND HEAT HAZE", values: &[("", "RUN"), ("731a39171b568298", "HEAT HAZE LEFT OUT"), ("02384a60fda6f2d0,731a39171b568298", "BOTH LEFT OUT")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
     // The card reads the game's memory where it is, in place of a copy (crate::inplace).

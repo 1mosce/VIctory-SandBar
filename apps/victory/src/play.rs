@@ -123,9 +123,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // No pass is left out (VICTORY_LEAVE_OUT unset). The decal heap's
+    // defragmentation (02384a60fda6f2d0, once 11.85 ms of the card a frame on
+    // 64-lane waves spun on 32 lanes) is ~26 us a dispatch now; the heat haze
+    // (731a39171b568298) was left out for smears behind characters, from
+    // depth the early depth test (VICTORY_EARLY_DEPTH, on) keeps right now:
+    // both run with nothing seen wrong (2026-12-02, RTX 3080, Series S, DLSS
+    // Quality, frames captured). ULTRA PERFORMANCE still leaves out the haze.
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -638,8 +642,8 @@ const ULTRA_OFF: &[&str] = &[
 /// ... the card memory it keeps under (6 GB in all, at most 1.5 GB of it for the title's
 /// memory arenas, which go to the PC's memory past that) ...
 const ULTRA_MEMORY: &[(&str, &str)] = &[("VICTORY_VRAM_BUDGET_MB", "6144"), ("VICTORY_MEMORY_CARD_MB", "1536")];
-/// ... and the passes it leaves out: face relocation and heat haze (as the default does).
-const ULTRA_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298";
+/// ... and the pass it leaves out: the heat haze (the default runs it).
+const ULTRA_LEAVE_OUT: &str = "731a39171b568298";
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
 const SAFE_START_LEAVES_OUT: &[&str] = &[
