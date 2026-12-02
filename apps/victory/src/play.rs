@@ -204,6 +204,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // ms a frame to none (2026-12-01). With room in the line for it.
     ("VICTORY_SUBMIT_FRAMES", "2"),
     ("VICTORY_SUBMIT_DEPTH", "128"),
+    // Copies of title memory outside buffers cut finer: on a 256 KiB grid,
+    // from the first address read; and a mesh program's vertex stream (a
+    // root view, no length) reaching to the next texture in use, not its
+    // 4 MiB cell and 2 MiB beyond (shadow.rs, `find_stream`). 2026-12-02,
+    // RTX 3080, Series S: 24.7-25.6 fps against 22.7-23.9, ~1 GB less video
+    // memory, the arena's refreshes 15.7 ms a frame against 23-25; turning
+    // the camera (VICTORY_SPIN) 16.3 fps against 15.3, its refreshes halved;
+    // meshes as before.
+    ("VICTORY_WINDOW_KB", "256"),
+    ("VICTORY_WINDOW_TAILS", "1"),
+    ("VICTORY_STREAM_BOUND", "1"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
@@ -2348,6 +2359,9 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_COMING_AT_SUBMIT", "1"),
                 ("VICTORY_SUBMIT_FRAMES", "2"),
                 ("VICTORY_SUBMIT_DEPTH", "128"),
+                ("VICTORY_WINDOW_KB", "256"),
+                ("VICTORY_WINDOW_TAILS", "1"),
+                ("VICTORY_STREAM_BOUND", "1"),
             ] {
                 assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
             }

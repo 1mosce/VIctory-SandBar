@@ -206,6 +206,36 @@ list close.
 Do **not** combine `VICTORY_COMING_AT_SUBMIT` with `VICTORY_SUBMIT_SPLIT`:
 together they glitched.
 
+### Finer copies of loose memory, and vertex streams up to the next texture
+
+`VICTORY_WINDOW_KB=256`, `VICTORY_WINDOW_TAILS=1` and `VICTORY_STREAM_BOUND=1`
+(`crates/victory-gpu/src/shadow.rs`; defaults of `victory play` since 0.2.x).
+
+Title memory the card reads outside any buffer object gets a copy of the
+window around it. The windows were 4 MiB cells, and an ask without a length
+(a root view) took its cell and 2 MiB beyond: **6 MB** each. In the 16 GiB
+arena nearly all of those came from mesh programs reading their vertex
+streams through root views (354 mesh programs, 8,107 stream addresses in one
+run), and the title streams a model's vertices in beside its textures. So
+each small stream held a 6 MB window over textures: 2.9 GB of windows for
+what lay within about 0.7 GB.
+
+Now a window starts at the first address read and is cut on a 256 KiB grid,
+and a vertex stream reaches to the next texture in use (a live index of the
+title's textures, made when one is first used and dropped when the title
+releases it), at least 64 KiB and never past the old 6 MB.
+
+Measured (RTX 3080, Series S, plain `victory play` starts with the other
+defaults on, four runs):
+
+- **24.7-25.6 fps** against 22.7-23.9;
+- **about 1 GB less video memory** (8.5-8.7 GB against 9.0-9.7 GB);
+- the arena's copy refreshes **15.7 ms** a frame (all threads) against 23-25;
+- with the camera turning (`VICTORY_SPIN=1`, a bench switch that holds the
+  right stick from 10 s after the world appears): 16.3 fps against 15.3, the
+  arena's refreshes 32 ms against 60;
+- meshes as before (frames captured and compared).
+
 ### Submit frames: the title may present a frame ahead
 
 `VICTORY_SUBMIT_FRAMES=2` and `VICTORY_SUBMIT_DEPTH=128`
@@ -293,6 +323,9 @@ VICTORY_NO_GUARDS=1
 VICTORY_COMING_AT_SUBMIT=1
 VICTORY_SUBMIT_FRAMES=2
 VICTORY_SUBMIT_DEPTH=128
+VICTORY_WINDOW_KB=256
+VICTORY_WINDOW_TAILS=1
+VICTORY_STREAM_BOUND=1
 ```
 
 A `play` start clears every `VICTORY_*` variable from its environment (except
@@ -325,7 +358,8 @@ scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More @{
   VICTORY_ARENA_UPLOAD='1'; VICTORY_LAND_IN_PLACE='2'; VICTORY_POOL_MIRROR='1277'
   VICTORY_POOL_MIRROR_TEXTURES='1'; VICTORY_POOL_BACK='0'
   VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1'
-  VICTORY_SUBMIT_FRAMES='2'; VICTORY_SUBMIT_DEPTH='128' }
+  VICTORY_SUBMIT_FRAMES='2'; VICTORY_SUBMIT_DEPTH='128'
+  VICTORY_WINDOW_KB='256'; VICTORY_WINDOW_TAILS='1'; VICTORY_STREAM_BOUND='1' }
 ```
 
 `VICTORY_MEMORY_MODEL=optimistic` (for `victory run`) sets only the first part
