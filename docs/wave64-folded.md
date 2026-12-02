@@ -213,10 +213,11 @@ wrote gives last frame's or another tile's texel. The fold itself is exact for a
 model below: same memory and LDS, word for word, on 64 random worlds each, with the lanes run in
 the console's order), so this ordering is what is left between the folded code and the console
 for the white specks and the grey wash of these programs folded (05d1c564), which put them on
-the wave-wide skip list. Not yet seen in game with the barriers.
+the wave-wide skip list. Seen in game with the barriers (2026-12-02, RTX 3080): no specks or grey
+wash, the lighting better, no cost; on in `victory play` since.
 
-`VICTORY_EXACT64=<hash prefix>,...` (or `1`: every program of the wave-wide skip list), off by
-default and part of the shader cache's key: a listed program no exact barrier-free form takes is
+`VICTORY_EXACT64=<hash prefix>,...` (or `1`: every program of the wave-wide skip list; `1` in
+`victory play`, off in the layer's own default) is part of the shader cache's key: a listed program no exact barrier-free form takes is
 folded with a group barrier before each LDS access in a block every lane runs and an LDS fence
 before the others (`lower::with_exact_lds`), and is never given an approximate form. A barrier
 of a one-warp group costs a few cycles; the fold itself doubles the work of a lane.
