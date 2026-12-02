@@ -166,7 +166,8 @@ buffers cost VRAM: leaving it out uses about 700 MB less video memory.
 Without the copy-back, faces stay frozen in their rest pose (issues #8, #9,
 #11): shaders are declared to write ~2.7 GB a frame over the pool in coarse
 ranges, and the title's CPU writes inside them (per-frame inputs, it seems)
-never reach the mirror. `VICTORY_POOL_COHERENT=1` (off by default, only with
+never reach the mirror. `VICTORY_POOL_COHERENT=1` (on in `victory play` with
+`_DIFF=1` and `_NARROW=1` since 2026-12-02, off in the layer; only with
 `VICTORY_POOL_BACK=0`) keeps a **coherent set**: a 64 KiB block joins when the
 sweep finds the title's CPU wrote it over declared shader writes. Inside the
 set the pool behaves as with `VICTORY_POOL_BACK=1` (CPU writes sent around the
@@ -360,6 +361,9 @@ VICTORY_LAND_IN_PLACE=2
 VICTORY_POOL_MIRROR=1277
 VICTORY_POOL_MIRROR_TEXTURES=1
 VICTORY_POOL_BACK=0
+VICTORY_POOL_COHERENT=1
+VICTORY_POOL_COHERENT_DIFF=1
+VICTORY_POOL_COHERENT_NARROW=1
 VICTORY_NO_GUARDS=1
 VICTORY_COMING_AT_SUBMIT=1
 VICTORY_SUBMIT_FRAMES=2
@@ -381,7 +385,8 @@ wins over the default in either of these ways:
   `VICTORY_POOL_MIRROR=`, removes the default instead.
 
 `0` turns each of the on/off switches off; `VICTORY_POOL_BACK=1` puts the
-pool's copy-back back in. The submit frames are numbers, not
+pool's copy-back back in, and `VICTORY_POOL_COHERENT=0` leaves the CPU writes
+over shader-written ranges out again (faces freeze). The submit frames are numbers, not
 on/off: `VICTORY_SUBMIT_FRAMES=1` and `VICTORY_SUBMIT_DEPTH=64` (or empty
 lines for both) are the layer's own behaviour from before; `VICTORY_SUBMIT_FRAMES=0`
 is stricter still (the present waits until its own frame is sent). Turning
@@ -398,6 +403,7 @@ scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -More @{
   VICTORY_CARD_POOLS='185:38:47'; VICTORY_HEAP_HOOKS='1'; VICTORY_CARD_FILLS='1'
   VICTORY_ARENA_UPLOAD='1'; VICTORY_LAND_IN_PLACE='2'; VICTORY_POOL_MIRROR='1277'
   VICTORY_POOL_MIRROR_TEXTURES='1'; VICTORY_POOL_BACK='0'
+  VICTORY_POOL_COHERENT='1'; VICTORY_POOL_COHERENT_DIFF='1'; VICTORY_POOL_COHERENT_NARROW='1'
   VICTORY_NO_GUARDS='1'; VICTORY_COMING_AT_SUBMIT='1'
   VICTORY_SUBMIT_FRAMES='2'; VICTORY_SUBMIT_DEPTH='128'
   VICTORY_WINDOW_KB='256'; VICTORY_WINDOW_TAILS='1'; VICTORY_STREAM_BOUND='1' }

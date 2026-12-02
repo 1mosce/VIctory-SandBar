@@ -204,6 +204,15 @@ const SETTINGS: &[(&str, &str)] = &[
     // 22.4-24.1 with the copy-back, the image as before, no flicker).
     ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
     ("VICTORY_POOL_BACK", "0"),
+    // Without the copy-back, the title's CPU writes over ranges shaders were declared to
+    // write were left out for good: frozen faces, jumping meshes. The coherent set sends
+    // them, only the dwords the CPU changed (DIFF, nothing copied back or landed), over the
+    // blocks where the CPU was seen changing what shaders write (NARROW): ~1.7 MB in 19
+    // ranges, ~0.09 MB and ~1.8 ms of CPU compare a frame. Faces right, no fps lost
+    // (2026-12-02, RTX 3080, Series S: 28.6 against 27.1 fps in the same scene).
+    ("VICTORY_POOL_COHERENT", "1"),
+    ("VICTORY_POOL_COHERENT_DIFF", "1"),
+    ("VICTORY_POOL_COHERENT_NARROW", "1"),
     // No guards outside the heaps of descriptors: the title's threads do not
     // wait on the write watch (watch.rs, `no_guards`).
     ("VICTORY_NO_GUARDS", "1"),
@@ -2373,6 +2382,9 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_LAND_IN_PLACE", "2"),
                 ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
                 ("VICTORY_POOL_BACK", "0"),
+                ("VICTORY_POOL_COHERENT", "1"),
+                ("VICTORY_POOL_COHERENT_DIFF", "1"),
+                ("VICTORY_POOL_COHERENT_NARROW", "1"),
                 ("VICTORY_NO_GUARDS", "1"),
                 ("VICTORY_COMING_AT_SUBMIT", "1"),
                 ("VICTORY_SUBMIT_FRAMES", "2"),
