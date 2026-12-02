@@ -9972,6 +9972,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Held while [`loose`] makes a window: one made at a time, outside [`LOOSE`]'s lock.
+static MAKING: Mutex<()> = Mutex::new(());
+
 /// A window the pass over the heap brought up to date for slots that shaders
 /// pick by index (`draw.rs`, `heap_buffer_pass`) counts as asked for in this
 /// frame, as one a draw names does ([`loose`]'s note). The pass keeps the
@@ -10022,43 +10025,60 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if grow() {
         return grown(address, end, unsized_ask, &note);
     }
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // Which window serves the ask, by what the table holds: a look only.
+    let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>, count: bool| -> (u64, u64) {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if any && (fine() || take_longer()) && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let held = holder(there, address, end);
+            if count
+                && !fine()
+                && let Some(held) = held
+                && held != named
+                && !map.contains_key(&named)
+            {
+                TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+            }
+            held.unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    // The window is there already (nearly always): readers share the lock,
+    // whatever the ask. (Taken for writing, every root view's ask with
+    // `VICTORY_WINDOW_TAILS` and every sized ask on a fine grid queued the
+    // recording threads behind each other: 2026-12-02, the camera turning,
+    // ~3 s of waits at `loose` in 60 frames.)
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&pick(&map, false)) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        let held = holder(there, address, end);
-        if !fine()
-            && let Some(held) = held
-            && held != named
-            && !map.contains_key(&named)
-        {
-            TAKEN[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+    // A new window is made one at a time ([`MAKING`]) but outside the
+    // table's lock: asks for windows that are there go on meanwhile.
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let key = pick(&map, true);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
         }
-        held.unwrap_or(named)
-    } else {
-        named
+        key
     };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    let shadow = made_window(start, len)?;
+    let shadow = made_window(key.0, key.1)?;
+    // Under the lock, with the handing out: see `let_go_idle`.
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     note(&shadow);
-    map.insert((start, len), shadow.clone());
+    map.insert(key, shadow.clone());
     Some(shadow)
 }
 

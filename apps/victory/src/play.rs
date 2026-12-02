@@ -215,6 +215,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WINDOW_KB", "256"),
     ("VICTORY_WINDOW_TAILS", "1"),
     ("VICTORY_STREAM_BOUND", "1"),
+    // Dynamic descriptor slots taken 256 at a time by each recording thread,
+    // not one table at a time under the heap's lock (descriptor/host.rs,
+    // `dynamic_chunk`): its waits 21-26 ms -> 0.6-0.7 ms a frame; turning the
+    // camera, frames over 100 ms 4.5 -> 3.2 %, the worst second's p95 210 -> 121 ms
+    // (with the windows' table read-locked, shadow.rs `loose`).
+    ("VICTORY_DYNAMIC_CHUNK", "256"),
     // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
     // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
     // writes left on the card in write-combined memory pulled faces and hair
@@ -2362,6 +2368,7 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_WINDOW_KB", "256"),
                 ("VICTORY_WINDOW_TAILS", "1"),
                 ("VICTORY_STREAM_BOUND", "1"),
+                ("VICTORY_DYNAMIC_CHUNK", "256"),
             ] {
                 assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
             }
