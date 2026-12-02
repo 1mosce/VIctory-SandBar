@@ -100,8 +100,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
     // The device losses that kept this off are where the switch is read.
-    // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("VICTORY_POOL_SMALL", "0"),
+    // Off on 2026-11-28 for trees flashing in and out, which came from the translator changes
+    // reverted in the same second (a1fe8350) and fixed the next morning (1b4b6cd4). On again
+    // (2026-12-02): spin bench, RTX 3080, Series S: 21.3 fps mean either way, 7.54 against
+    // 8.65 GB of video memory, 20.2 against 21.8 GB private.
+    ("VICTORY_POOL_SMALL", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
